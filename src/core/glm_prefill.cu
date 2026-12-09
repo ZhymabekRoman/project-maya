@@ -5664,6 +5664,44 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
         bool stop = false;
         std::string stage_err;
         const size_t slot = (size_t) Tc * 4 * E;
+        const size_t peer_slot = (size_t) chunk_len(0) * pf_hop_floats(g_);
+        // Each boundary owns two source-device slots. A slot is reused only after
+        // the receiving stream has synchronized its peer copy and marked it consumed.
+        std::vector<float*> peer_slots((size_t) np, nullptr);
+        const std::shared_ptr<void> peer_cleanup(nullptr, [&](void*) {
+            for (int k = 0; k + 1 < np; ++k) {
+                if (peer_slots[(size_t) k] != nullptr) {
+                    cudaSetDevice(parts[(size_t) k]->dev_);
+                    cudaFree(peer_slots[(size_t) k]);
+                }
+            }
+            cudaSetDevice(dev_);
+        });
+        const char* peer_setting = std::getenv("MAYA_GLM_P2P");
+        if (peer_setting != nullptr && std::atoi(peer_setting) != 0) {
+            for (int k = 0; k + 1 < np; ++k) {
+                Glm5Model* src = parts[(size_t) k];
+                Glm5Model* dst = parts[(size_t) k + 1];
+                int can_access = 0;
+                cudaSetDevice(dst->dev_);
+                if (cudaDeviceCanAccessPeer(&can_access, dst->dev_, src->dev_) != cudaSuccess || !can_access)
+                    continue;
+                const cudaError_t enabled = cudaDeviceEnablePeerAccess(src->dev_, 0);
+                if (enabled != cudaSuccess && enabled != cudaErrorPeerAccessAlreadyEnabled) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                (void) cudaGetLastError();
+                cudaSetDevice(src->dev_);
+                if (cudaMalloc((void**) &peer_slots[(size_t) k], 2 * peer_slot * sizeof(float)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    peer_slots[(size_t) k] = nullptr;
+                }
+                std::fprintf(stderr, "glm prefill: CUDA%d -> CUDA%d pipeline hop via %s\n",
+                             src->dev_, dst->dev_, peer_slots[(size_t) k] ? "peer" : "host");
+            }
+            cudaSetDevice(dev_);
+        }
         const auto fail = [&](std::string e) {
             std::lock_guard<std::mutex> lk(mu);
             if (stage_err.empty()) stage_err = std::move(e);
@@ -5678,9 +5716,17 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
                 cv.wait(lk, [&] { return consumed[(size_t) k] >= c - 1 || stop; });
                 if (stop) return false;
             }
-            cudaMemcpyAsync(m->pf_->hop_h + (size_t) (c & 1) * slot, m->pf_->R,
-                            (size_t) T * pf_hop_floats(m->g_) * sizeof(float), cudaMemcpyDeviceToHost, m->fast_->cs);
+            const size_t bytes = (size_t) T * pf_hop_floats(m->g_) * sizeof(float);
+            const cudaError_t copy = peer_slots[(size_t) k]
+                ? cudaMemcpyAsync(peer_slots[(size_t) k] + (size_t) (c & 1) * peer_slot, m->pf_->R,
+                                  bytes, cudaMemcpyDeviceToDevice, m->fast_->cs)
+                : cudaMemcpyAsync(m->pf_->hop_h + (size_t) (c & 1) * slot, m->pf_->R,
+                                  bytes, cudaMemcpyDeviceToHost, m->fast_->cs);
             std::string e;
+            if (!glmfast::cuda_ok(copy, "glm prompt hop out copy", e)) {
+                fail(e);
+                return false;
+            }
             if (!glmfast::cuda_ok(cudaStreamSynchronize(m->fast_->cs), "glm prompt hop out", e)) {
                 fail(e);
                 return false;
@@ -5709,9 +5755,18 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
                     const int64_t p0 = pos_start + (int64_t) c * Tc;
                     if (m->pf_->stages && m->pf_->sev_h0 != nullptr) cudaEventRecord(m->pf_->sev_h0, m->fast_->cs);
                     m->pf_->sev_hop = m->pf_->stages;   // (this chunk arrived over the hop: the line below reads it)
-                    cudaMemcpyAsync(m->pf_->R, up->pf_->hop_h + (size_t) (c & 1) * slot,
-                                    (size_t) T * pf_hop_floats(m->g_) * sizeof(float), cudaMemcpyHostToDevice,
-                                    m->fast_->cs);
+                    const size_t hop_bytes = (size_t) T * pf_hop_floats(m->g_) * sizeof(float);
+                    const cudaError_t copy = peer_slots[(size_t) k - 1]
+                        ? cudaMemcpyPeerAsync(m->pf_->R, m->dev_,
+                                              peer_slots[(size_t) k - 1] + (size_t) (c & 1) * peer_slot,
+                                              up->dev_, hop_bytes, m->fast_->cs)
+                        : cudaMemcpyAsync(m->pf_->R, up->pf_->hop_h + (size_t) (c & 1) * slot,
+                                          hop_bytes, cudaMemcpyHostToDevice, m->fast_->cs);
+                    std::string copy_err;
+                    if (!glmfast::cuda_ok(copy, "glm prompt hop in copy", copy_err)) {
+                        fail(copy_err);
+                        return;
+                    }
                     if (m->pf_->stages && m->pf_->sev_h1 != nullptr) cudaEventRecord(m->pf_->sev_h1, m->fast_->cs);
                     std::string e2;
                     if (!glmfast::cuda_ok(cudaStreamSynchronize(m->fast_->cs), "glm prompt hop in", e2)) {
