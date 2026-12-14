@@ -180,6 +180,18 @@ inline int warm_pool_slots(bool unified, int slots, int experts, int spares) {
     return full_unified_pool(unified, slots, experts) ? experts : std::min(experts, std::max(0, slots - spares));
 }
 
+// MAYA_GLM_PIN_HOT: how many of a layer's warmed VRAM residents (the first `warm` of its start order - the expert
+// profile's, or the usage file's, hottest) are pinned: never demoted, evicted or moved over by a prompt's lending.
+// `setting` below 1 is a share of `warm`, 1 or more an expert count; 0 (or less, or not a number) = off. At least
+// max(4, warm / 10) residents stay unpinned, so the spares can still be refilled from the layer's cold end, and a
+// pool that holds every expert of the layer pins nothing (nothing is ever evicted there).
+inline int pin_hot_count(double setting, int warm, int experts) {
+    if (!(setting > 0.0) || warm <= 0 || warm >= experts) return 0;
+    const int want = setting < 1.0 ? (int) ((double) warm * setting) : (int) std::min<double>(setting, 1e9);
+    const int room = warm - std::max(4, warm / 10);
+    return std::max(0, std::min(want, room));
+}
+
 // Ordinary tiers and staging-only APU tiers retain their existing sizing policy.
 inline bool balanced_resident_ram(bool requested, bool resident, bool staging_only) {
     return requested && resident && !staging_only;

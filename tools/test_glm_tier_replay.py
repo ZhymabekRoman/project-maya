@@ -72,6 +72,29 @@ class ReplayTest(unittest.TestCase):
         self.assertGreater(r["fetch"], 0.0)
         self.assertLessEqual(r["fetch"] + r["cpu"], 2.0)
 
+    def test_pinned_experts_survive_a_burst_of_one_off_routes(self):
+        # 10 residents (experts 0-9) + 3 spares under LRU; 8 tokens of experts never seen before (fetched, promoted)
+        # push every unpinned resident out; then 4 tokens route experts 0-3 again. pin:4 keeps them: those hit.
+        burst = [route(3, [100 + 8 * t + k for k in range(8)], fetch=255) for t in range(8)]
+        back = [route(3, [0, 1, 2, 3, 200, 201, 202, 203], fetch=255) for _ in range(4)]
+        rows = [gtr.parse_route(x) for x in burst + back]
+        usage = usage_for((3,), n_expert=16)
+        plain = gtr.replay(rows, usage, 13, "evict:lru", [0] * 9)
+        pinned = gtr.replay(rows, usage, 13, "evict:lru,pin:4", [0] * 9)
+        self.assertGreater(pinned["hit"], plain["hit"])
+        # pinned: experts 0-3 hit in each of the last 4 tokens (16 of 96 routes), plus what the spares promote;
+        # unpinned, the first of those tokens misses all four
+        self.assertGreaterEqual(pinned["hit"], 100.0 * 16 / (12 * 8))
+        self.assertAlmostEqual(pinned["fetch"] * 12, plain["fetch"] * 12 - 10)
+
+    def test_pin_count_matches_the_engine_rule(self):
+        self.assertEqual(gtr.pin_hot_count(0, 100, 288), 0)
+        self.assertEqual(gtr.pin_hot_count(0.5, 100, 288), 50)
+        self.assertEqual(gtr.pin_hot_count(0.99, 100, 288), 90)    # at least max(4, warm / 10) stay unpinned
+        self.assertEqual(gtr.pin_hot_count(12, 100, 288), 12)
+        self.assertEqual(gtr.pin_hot_count(12, 10, 288), 6)
+        self.assertEqual(gtr.pin_hot_count(0.5, 288, 288), 0)     # every expert in VRAM: nothing to protect
+
 
 class MainTest(unittest.TestCase):
     def test_prints_one_line_per_policy(self):

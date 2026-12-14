@@ -337,6 +337,11 @@ int main(int argc, char** argv) {
             n_embd = (int) c->a;
             c->caps = ok && h.win_ready() ? hl::kCapWin : 0u;   // (the window call: kComputeWin)
             c->d = ok && h.integrated() ? 1 : 0;   // (0: a discrete card - the lead keeps the RAM tier, see open_link)
+            if (ok && !h.integrated()) {   // (a discrete card: its free VRAM, so a split's parts can share it out)
+                size_t fr = 0, tot = 0;
+                c->c = cudaMemGetInfo(&fr, &tot) == cudaSuccess ? (int64_t) fr : -1;
+                cudaGetLastError();
+            }
             if (ok && xchg != nullptr && !h.pf_attach(xchg, (size_t) xbytes, xcap, err)) {
                 std::fprintf(stderr, "maya-glm-helper: %s (prompt calls will fail)\n", err.c_str());
                 err.clear();

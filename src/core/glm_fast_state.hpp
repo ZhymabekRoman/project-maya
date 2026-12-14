@@ -35,17 +35,42 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_IX86) || defined(_M_X64))
+#include <intrin.h>
+#endif
 
 namespace maya::core {
 namespace glmfast {
+// Host popcount without requiring C++20 <bit> in .cu translation units (nvcc defaults to -std=c++17).
+inline int popcount32(unsigned int x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(x);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    return (int) __popcnt(x);
+#else
+    int n = 0;
+    while (x != 0u) {
+        x &= x - 1u;
+        ++n;
+    }
+    return n;
+#endif
+}
+
 inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
     return false;
 }
 inline bool wait_event(cudaEvent_t ev, const char* what, std::string& err) {
-    cudaError_t e;
-    while ((e = cudaEventQuery(ev)) == cudaErrorNotReady) std::this_thread::yield();
+    // (a short spin for the wait's first microseconds, then a sleep backoff - the yield-only loop once burned a
+    // whole core per draft round while the NextN chain ran)
+    cudaError_t e = cudaErrorNotReady;
+    for (int i = 0; e == cudaErrorNotReady; ++i) {
+        e = cudaEventQuery(ev);
+        if (i < 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
     return cuda_ok(e, what, err);
 }
 // MAYA_GLM_DET_TRACE=1 (debug): "DT ..." lines on stderr - hashes of the placement at every boundary and of each
@@ -264,6 +289,18 @@ public:
         idle_cv_.notify_all();
     }
     int active() const { return active_.load(std::memory_order_acquire); }
+    // ---- lending (MAYA_GLM_CPU_LEND=1, a split's per-part pools): a run() on this pool also posts its batch to the
+    // peer pool when that pool is idle (its own run() not in progress), and the peer's awake workers take this batch's
+    // jobs until the batch runs out or the peer's own caller posts a batch of its own - then they go back to it after
+    // the job in hand.  Sleeping peer workers are not woken (a futex on the critical path; spinning ones join in ~us).
+    // Two pools may lend to each other: each only try_locks the other's run lock, so neither ever waits for it.
+    void set_peer(Workers* p) { peer_.store(p != this ? p : nullptr, std::memory_order_release); }
+    // threads a batch posted now could add from the peer (0: no peer, or it is busy) - for the caller's job count
+    int lendable() const {
+        const Workers* p = peer_.load(std::memory_order_acquire);
+        if (p == nullptr || p->concurrent_ || p->running_.load(std::memory_order_acquire)) return 0;
+        return std::max(0, p->active() - 1 - p->sleeping_.load(std::memory_order_relaxed));
+    }
     // the priority of this thread's batches on a concurrent pool (higher first; default 0)
     static void set_thread_prio(int p) { tl_prio() = p; }
 
@@ -279,18 +316,31 @@ private:
         int total = 0;
         alignas(64) std::atomic<int> next{0};
         alignas(64) std::atomic<int> done{0};
+        std::atomic<int> lent{0};   // a borrower still reads this slot (its help batch): no reuse until it closes it
     };
-    struct alignas(64) WorkerSlot {
-        std::atomic<uint64_t> state{0};
+    // a borrowed batch, as the lender's workers see it: the borrower's slot, its jobs, and the lender's help generation
+    struct Lend {
+        BatchSlot* B;
+        InvokeFn inv;
+        const void* ctx;
+        int n;
+        const std::atomic<uint64_t>* lender_gen;
+        uint64_t hg;
     };
-
-    static int& tl_prio() {
-        static thread_local int p = 0;
-        return p;
+    // one help job on the lender: the borrower's jobs while the lender has no batch of its own
+    static void help_job(const void* p, int) {
+        const Lend& L = *static_cast<const Lend*>(p);
+        int ran = 0;
+        while (L.lender_gen->load(std::memory_order_acquire) == L.hg) {
+            const int idx = L.B->next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= L.n) break;
+            L.inv(L.ctx, idx);
+            ++ran;
+        }
+        if (ran > 0) L.B->done.fetch_add(ran, std::memory_order_release);
     }
-    void run_seq(int n, InvokeFn inv, const void* ctx) {
-        std::lock_guard<std::mutex> one(run_mu_);   // one sequential batch at a time
-        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+    // the next ring slot for batch g, once no worker (and no borrower) is still in its last use; under run_mu_
+    BatchSlot& slot_for(uint64_t g) {
         const size_t slot = (size_t) (g & kRingMask);
         BatchSlot& B = ring_[slot];
         if (g > kRing) {
@@ -321,6 +371,55 @@ private:
                 }
             }
         }
+        while (B.lent.load(std::memory_order_acquire) != 0) cpu_relax();
+        return B;
+    }
+    // post a help batch for L (L.hg set here) of one job a worker, if this pool is idle; the slot in *hb (lent until
+    // the borrower's close_help).  No wake-up: only spinning workers take it
+    bool post_help(Lend& L, BatchSlot** hb) {
+        if (concurrent_ || !run_mu_.try_lock()) return false;
+        const int nj = active() - 1;
+        if (nj <= 0 || sleeping_.load(std::memory_order_seq_cst) >= nj) {
+            run_mu_.unlock();
+            return false;
+        }
+        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+        BatchSlot& H = slot_for(g);
+        L.lender_gen = &gen_;
+        L.hg = g;
+        H.lent.store(1, std::memory_order_relaxed);
+        H.invoke = &help_job;
+        H.ctx = &L;
+        H.total = nj;
+        H.next.store(0, std::memory_order_relaxed);
+        H.done.store(0, std::memory_order_relaxed);
+        H.gen.store(g, std::memory_order_release);
+        gen_.store(g, std::memory_order_seq_cst);
+        run_mu_.unlock();
+        *hb = &H;
+        return true;
+    }
+    // no worker starts the help batch any more, and those that did are done with it (and with L)
+    static void close_help(BatchSlot& H) {
+        const int nj = H.total;
+        int unclaimed = 0;
+        while (H.next.fetch_add(1, std::memory_order_acq_rel) < nj) ++unclaimed;
+        while (H.done.load(std::memory_order_acquire) < nj - unclaimed) cpu_relax();
+        H.lent.store(0, std::memory_order_release);
+    }
+    struct alignas(64) WorkerSlot {
+        std::atomic<uint64_t> state{0};
+    };
+
+    static int& tl_prio() {
+        static thread_local int p = 0;
+        return p;
+    }
+    void run_seq(int n, InvokeFn inv, const void* ctx) {
+        std::lock_guard<std::mutex> one(run_mu_);   // one sequential batch at a time
+        running_.store(true, std::memory_order_release);
+        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+        BatchSlot& B = slot_for(g);
         B.invoke = inv;
         B.ctx = ctx;
         B.total = n;
@@ -332,6 +431,11 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
+        // more jobs than this pool's threads: the idle peer's spinning workers take some too
+        Lend L{&B, inv, ctx, n, nullptr, 0};
+        BatchSlot* hb = nullptr;
+        if (Workers* p = peer_.load(std::memory_order_acquire); p != nullptr && n > active())
+            (void) p->post_help(L, &hb);
         int ran = 0;
         for (;;) {
             const int idx = B.next.fetch_add(1, std::memory_order_relaxed);
@@ -341,6 +445,8 @@ private:
         }
         if (ran > 0) B.done.fetch_add(ran, std::memory_order_release);
         while (B.done.load(std::memory_order_acquire) < n) cpu_relax();
+        if (hb != nullptr) close_help(*hb);
+        running_.store(false, std::memory_order_release);
     }
     void work(int id, uint64_t g) {
         worker_slot_[(size_t) id].state.exchange((g << 1) | 1ull, std::memory_order_seq_cst);
@@ -505,6 +611,8 @@ private:
     uint64_t cached_active_epoch_{0};
     Slot slots_[kSlots];
     std::atomic<uint64_t> epoch_{0};
+    std::atomic<Workers*> peer_{nullptr};
+    std::atomic<bool> running_{false};   // a run_seq in progress (lendable()'s hint; post_help's try_lock decides)
     std::vector<std::thread> th_;
 };
 
@@ -566,6 +674,8 @@ struct Glm5Model::ProvRoute {
 struct Glm5Model::FastState {
     bool unified_memory = false;   // set for integrated devices on Linux (HIP APUs, CUDA's GB10 / Grace); Windows keeps the discrete policy
     cudaStream_t cs = nullptr, copy = nullptr, ps = nullptr;   // ps: the prefetch side stream
+    cudaStream_t cs_bak = nullptr;   // MAYA_GLM_KDA_BAK_PARALLEL: the recurrent-state backup's side stream
+    cudaEvent_t ev_bak_go = nullptr, ev_bak_done = nullptr;   // its ordering against cs (spec_kda_copy)
     cudaEvent_t ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr, ev_pf = nullptr, ev_pf_prev = nullptr;
     int max_pf = 0;   // MAYA_GLM_PREFETCH_N: measured a net LOSS on Mercury (the window between routes is shorter than one fetch)
     std::atomic<uint64_t> prefetches{0};
@@ -759,6 +869,7 @@ struct Glm5Model::FastState {
     // MAYA_GLM_RESIDENT_SKIP=0 launches them anyway (A/B); on by default on AMD only (glmfast::on_by_default_on_amd).
     bool all_resident = false;
     bool all_in_vram = false;   // every expert in VRAM as of the last boundary, whatever MAYA_GLM_RESIDENT_SKIP says
+    bool all_vram_or_helper = false;   // every expert in VRAM or owned by helper (moe_wait / moe_fetch are no-ops)
     // MAYA_GLM_SKIP_EMPTY=1: the same per layer for the batched rows (glm_rows.cu; the token path keeps the rule
     // above, its layers' launches are in its graphs' key) - layer_res[il]: every expert of layer il in VRAM as of the
     // last boundary, so its routes leave out the wait, the fetch and the CPU lane's wait.  Off: empty.
@@ -777,17 +888,22 @@ struct Glm5Model::FastState {
             }
         }
         bool all = true;
-        for (int il = l0; il < lt && all; ++il) {
+        bool all_vh = true;
+        for (int il = l0; il < lt && (all || all_vh); ++il) {
             if (!L[(size_t) il].moe) continue;
             const int* so = slot_of.data() + (size_t) il * n_expert;
             for (int e = 0; e < n_expert; ++e)
                 if (so[e] < 0) {
                     all = false;
-                    break;
+                    if (!helper.owns(il * n_expert + e)) {
+                        all_vh = false;
+                        break;
+                    }
                 }
         }
         all_in_vram = all;
         all_resident = on && all;
+        all_vram_or_helper = on && all_vh;
     }
     // Every expert a verify window's routes can pick in layers [l0, l1) is, as of the last boundary, in this device's
     // VRAM or the linked helper's own: a route then only looks its experts up - no spare or scratch slot, no fetch, no
@@ -806,6 +922,10 @@ struct Glm5Model::FastState {
         return true;
     }
     std::vector<uint32_t> cnt;   // il * n_expert + e -> LFU count (aged), over both tiers
+    // MAYA_GLM_PIN_HOT (opt-in): il * n_expert + e -> 1 for a hot expert the warm-up pinned in VRAM - never a
+    // victim of the spare refill, the background demotions or a prompt's lending (empty: nothing pinned)
+    std::vector<uint8_t> pinned;
+    bool is_pinned(size_t key) const { return key < pinned.size() && pinned[key] != 0; }
     // ... and the long memory: routes per key across sessions (expert_usage.txt), halved when one passes 2^30 -
     // the warm-up fills the tiers in its order (this user's experts first)
     std::vector<uint32_t> usage;
@@ -930,6 +1050,11 @@ struct Glm5Model::FastState {
     std::shared_ptr<glmfast::Workers> cpu_pool;
     GlmExpertHelper helper;   // opt-in, independent expert ownership on the secondary GPU
     uint8_t* helper_owned_d = nullptr;   // primary router excludes these experts from PCIe admission/prefetch
+    unsigned long long* helper_ptr_d = nullptr; // [n_keys] helper device pointers for direct peer mailbox
+#if defined(MAYA_USE_HIP)
+    uint32_t* peer_base_seq_d = nullptr; // lead GPU device base seq for peer_route_multi_kernel (graph-safe)
+    uint32_t peer_seq_h = 0;             // monotonic peer mailbox sequence counter (bypassing fast_service)
+#endif
     uint64_t helper_swaps = 0;
     std::atomic<bool> helper_failed{false};
     std::string helper_error;
@@ -1040,6 +1165,9 @@ struct Glm5Model::FastState {
         gf::CpuAnswer* ans_h[16] = {};      // host-mapped answer slots for tokens 1.. (token 0: cpu_ans_h)
         void* ans_d[16] = {};
         bool per_token = false;             // the batched MoE off for this pass (the redo after a scratch clash)
+        bool peer_active = false;           // direct GPU-to-GPU peer mailbox active for this window pass
+        bool peer_route_active = false;     // parallel T-token peer_route_multi_kernel active (bypasses fast_service)
+        int peer_idx = 0;                   // 0-based MoE layer index for peer_route_multi_kernel
         bool piped = false;                 // this window is a pipelined one (win_pipe_begin), not window()'s
         int pipe_t = -1;                    // window_pipe: the token whose layers are being enqueued (its KDA inputs
                                             // to kin row pipe_t); -1 otherwise
@@ -1096,6 +1224,10 @@ struct Glm5Model::FastState {
     } cpu_win;
     std::vector<float> cpu_x3;                               // EXL3: per expert gate / up inputs, h, down input, out
     std::atomic<uint64_t> cpu_experts{0}, cpu_routes{0}, cpu_us{0};
+    // MAYA_GLM_DEFER_TAIL (tail deferral): the deferred half of a route's CPU-lane answer (host-mapped, allocated on the
+    // first decode that defers), and how many routes / experts it carried (the engine's last line says them)
+    gf::CpuAnswer* defer_ans_h = nullptr;
+    std::atomic<uint64_t> tail_routes{0}, tail_cpu_experts{0}, tail_experts{0};
     // MAYA_GLM_SPEC_CANCEL=1 (the pipelined two-half decode, a head half of one GPU): the head's speculative pass reads
     // the pinned, host-mapped word spec_live_h at every layer (skip_gate) into spec_skip_d - 1: its draft still stands,
     // 0: the draft was wrong, its heavy kernels do nothing from that layer on and the redo can start at once
@@ -1146,6 +1278,8 @@ struct Glm5Model::FastState {
     bool kda_graph_on = false;       // this token's layers go through kda_graphs (fast_layers, MAYA_GLM_KDA_GRAPH)
     bool kda_graph_broken = false;   // a capture failed once: direct launches for this engine's life
     glmfast::LayerGraphs kda_graphs;
+    bool win_graph_broken = false;   // verify-window graph capture failed once: direct launches for this engine's life
+    glmfast::LayerGraphs win_graphs;
     std::vector<cudaEvent_t> pev;
     std::vector<const char*> pname;
     size_t pn = 0;

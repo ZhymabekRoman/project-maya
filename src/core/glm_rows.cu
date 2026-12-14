@@ -350,6 +350,13 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
             if (il != l0_) std::swap(rw[i].Rc, rw[i].Ro);
         }
         if (batch) gf::hc_rows(hb, n, s);
+        // each row's layer input - the DFlash drafter's feature when it reads this layer - into its own
+        // conversation's drafter context (the token path's dflash_capture, a row at a time).  Only where every
+        // conversation has a context of its own (mtpw_dflash): one shared ring would mix the conversations' positions
+        if (cap_d_ != nullptr && cap_d_->n_contexts() > 1 && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0)
+            for (int i = 0; i < n; ++i)
+                if (rw[i].seq < cap_d_->n_contexts())
+                    dflash_capture_seq(il, rw[i].Rc, 1, rw[i].p, rw[i].seq, F->cap, F->cap_rows, s);
 
         if (Ly.recr) {
             gf::MvJob j[6];

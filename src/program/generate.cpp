@@ -1158,7 +1158,7 @@ static int glm_pack_generate(const Options& o) {
                     (long long) (st.pool_gb * 1024.0), model.geometry().n_expert * (model.geometry().n_layers - model.geometry().dense_lead),
                     (long long) st.pool_slots, st.pool_gb, (long long) st.ram_slots, st.ram_gb, model.has_mtp() ? 1 : 0,
                     model.dflash_ready() ? 1 : 0, model.vision_lend_bytes(), model.cpu_lane_threads(),
-                    model.cpu_lane_threads_max(), model.pcie_share(), !model.tp_on() && model.prefill_chunk_for(256) > 1);
+                    model.cpu_lane_threads_max(), model.pcie_share(), (!model.tp_on() || model.tp_p2p_on()) && model.prefill_chunk_for(256) > 1);
         if (model.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
             std::printf("INFO ablate=1 ablate_default=%d\n", o.ablate_default ? 1 : 0);
         // the Monitor's map of each GPU: what each part holds on its card, in bytes (Glm5Model::VramReport) - the
@@ -1368,16 +1368,28 @@ static int glm_pack_generate(const Options& o) {
     // the request's ablate=0|1 (GEN key; -1: --ablate-default) and whether it projects the --ablate direction
     int req_abl = -1;
     const auto abl_req = [&]() { return model.ablate_loaded() && (req_abl >= 0 ? req_abl != 0 : o.ablate_default); };
-    uint64_t snap_img_hash = 1469598103934665603ull;
+    // The multi scheduler also uses this static constant as a default member initializer.
+    static constexpr uint64_t kNoImages = 1469598103934665603ull;
+    uint64_t snap_img_hash = kNoImages;
+    std::vector<uint64_t> image_prefix_hashes;   // reset whenever the current request's image rows change
     const auto img_hash = [&](size_t len) {
-        uint64_t h = 1469598103934665603ull;   // FNV-1a over the positions and rows inside [0, len)
-        const size_t E = (size_t) model.geometry().n_embd;
-        for (size_t k = 0; k < cur_img_pos.size() && (size_t) cur_img_pos[k] < len; ++k) {
-            const unsigned char* b = (const unsigned char*) (cur_img_rows.data() + k * E);
-            for (size_t j = 0; j < E * sizeof(float); ++j) h = (h ^ b[j]) * 1099511628211ull;
-            h = (h ^ (uint64_t) cur_img_pos[k]) * 1099511628211ull;
+        const auto end = std::lower_bound(cur_img_pos.begin(), cur_img_pos.end(), static_cast<int64_t>(len));
+        const size_t rows = static_cast<size_t>(end - cur_img_pos.begin());
+        if (rows == 0) return kNoImages;
+
+        // Extend only as far as needed. Keep the byte and position order used by saved slots.
+        constexpr uint64_t prime = 1099511628211ull;
+        const size_t width = static_cast<size_t>(model.geometry().n_embd);
+        const size_t row_bytes = width * sizeof(float);
+        image_prefix_hashes.reserve(cur_img_pos.size());
+        uint64_t hash = image_prefix_hashes.empty() ? kNoImages : image_prefix_hashes.back();
+        for (size_t row = image_prefix_hashes.size(); row < rows; ++row) {
+            const auto* bytes = reinterpret_cast<const unsigned char*>(cur_img_rows.data() + row * width);
+            for (size_t byte = 0; byte < row_bytes; ++byte) hash = (hash ^ bytes[byte]) * prime;
+            hash = (hash ^ static_cast<uint64_t>(cur_img_pos[row])) * prime;
+            image_prefix_hashes.push_back(hash);
         }
-        return h;
+        return image_prefix_hashes[rows - 1];
     };
     // CONVERSATION SLOTS (the fast path): a request that does not continue the conversation in the model first sets
     // that conversation aside in a file (Glm5Model::slot_save: its snapshot and DSA caches), then takes back the slot
@@ -1388,9 +1400,6 @@ static int glm_pack_generate(const Options& o) {
     // them and is taken back only by a prompt with the same pictures at the same places.  Or the slots
     // live in RAM and nothing reaches the disk: MAYA_GLM_SLOT_RAM_GB (0, off) caps their bytes there - the states
     // are host buffers that die with the run, so SLOT_DIR, SLOT_GB (1) and the disk-space guard do not apply.
-    // (static: the multi path's Ctx, a local struct, uses it as a default member value - MSVC accepts that of a static
-    // only, and a local constant left Ctx without a default constructor: "std::construct_at: no matching function")
-    static constexpr uint64_t kNoImages = 1469598103934665603ull;   // img_hash() of a prefix without pictures
     struct Slot {
         std::vector<int32_t> tokens;
         std::string path;                       // empty when the slot is a RAM buffer (slot_ram)
@@ -1576,7 +1585,9 @@ static int glm_pack_generate(const Options& o) {
         return lru;
     };
     // the conversation in the model (its snapshot, snap_tokens) into a slot
+    const bool slot_trace = [] { const char* v = std::getenv("MAYA_SLOT_TRACE"); return v && std::atoi(v) != 0; }();
     const auto slot_put = [&](const char* why) {
+        const auto trace_start = std::chrono::steady_clock::now();
         if (slot_max <= 0 || snap_in_slot || snap_tokens.size() < slot_min) return;
         if (model.ablating()) return;   // (--ablate: a projected conversation is not kept - it is read again)
         // an earlier state of this conversation is superseded (the same pictures: the same tokens with other
@@ -1587,6 +1598,7 @@ static int glm_pack_generate(const Options& o) {
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
                 slot_drop(i);
         while (!slots.empty() && slots.size() >= (size_t) slot_max) slot_drop(slot_lru(SIZE_MAX));
+        const auto trace_save_start = std::chrono::steady_clock::now();
         if (slot_ram) {   // the conversation is parked in a host buffer; nothing touches the disk
             const auto t0 = std::chrono::steady_clock::now();
             std::string e;
@@ -1617,6 +1629,7 @@ static int glm_pack_generate(const Options& o) {
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), slots.size(),
                           gb(total).c_str(), evicted ? ", least recently used dropped to stay under the RAM cap" : "");
             note(m);
+            if (slot_trace) std::fprintf(stderr, "glm slot trace: save tokens=%zu prep=%.3f save_total=%.3f s storage=ram\n", snap_tokens.size(), std::chrono::duration<double>(trace_save_start - trace_start).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - trace_start).count());
             return;
         }
         std::error_code ec;
@@ -1659,6 +1672,7 @@ static int glm_pack_generate(const Options& o) {
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), slots.size(),
                       gb(total).c_str(), evicted ? ", least recently used removed to stay under the size cap" : "");
         note(m);
+        if (slot_trace) std::fprintf(stderr, "glm slot trace: save tokens=%zu prep=%.3f save_total=%.3f s storage=disk\n", snap_tokens.size(), std::chrono::duration<double>(trace_save_start - trace_start).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - trace_start).count());
     };
     // the longest slot this prompt continues, back in the model: the tokens it covers (0: none)
     const auto slot_take = [&](const std::vector<int32_t>& prompt) -> size_t {
@@ -1666,6 +1680,7 @@ static int glm_pack_generate(const Options& o) {
       for (;;) {   // the longest slot this prompt continues; one that will not load (saved by another model layout, a
                    // damaged file) is dropped and the next-longest tried - before, the first failure read the whole
                    // prompt from token 0 although a shorter slot or a checkpoint held most of it
+        const auto trace_find_start = std::chrono::steady_clock::now();
         size_t best = SIZE_MAX, len = 0;
         for (size_t i = 0; i < slots.size(); ++i) {
             const auto& t = slots[i].tokens;
@@ -1675,8 +1690,12 @@ static int glm_pack_generate(const Options& o) {
                 len = t.size();
             }
         }
-        if (best == SIZE_MAX) return 0;
+        if (best == SIZE_MAX) {
+            if (slot_trace) std::fprintf(stderr, "glm slot trace: lookup prompt=%zu slots=%zu matched=0 lookup=%.3f s\n", prompt.size(), slots.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - trace_find_start).count());
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
+        if (slot_trace) std::fprintf(stderr, "glm slot trace: lookup prompt=%zu slots=%zu matched=%zu lookup=%.3f s\n", prompt.size(), slots.size(), len, std::chrono::duration<double>(t0 - trace_find_start).count());
         std::string e;
         const bool back = slots[best].data
                               ? model.slot_load(*slots[best].data, (int64_t) len, e)
@@ -1702,6 +1721,7 @@ static int glm_pack_generate(const Options& o) {
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                       prompt.size() - len);
         note(m);
+        if (slot_trace) std::fprintf(stderr, "glm slot trace: restore tokens=%zu io=%.3f s\n", len, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         return len;
       }
     };
@@ -2625,12 +2645,13 @@ static int glm_pack_generate(const Options& o) {
     const bool mtp_rows = multi && model.mtpw_ok();
     if (multi && maya::core::Glm5Model::multi_mtp_setting() > 0 && !mtp_rows)
         std::fprintf(stderr, "glm multi mtp: MAYA_GLM_MULTI_MTP is set but not used here - it needs MAYA_GLM_SPLIT_ROWS "
-                             "on a split (or one GPU), the NextN block loaded (no MAYA_GLM_NO_MTP) and no --dflash\n");
+                             "on a split (or one GPU), and the NextN block loaded (no MAYA_GLM_NO_MTP) or a --dflash "
+                             "drafter with a context for every conversation\n");
     if (mtp_rows)
         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
-                             "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
-                     maya::core::Glm5Model::rows_max());
-    if (multi && model.dflash_ready())
+                             "(%d rows a group), drafted by %s\n", maya::core::Glm5Model::multi_mtp_setting(),
+                     maya::core::Glm5Model::rows_max(), model.mtpw_dflash() ? "DFlash2" : "the NextN block");
+    if (multi && model.dflash_ready() && !mtp_rows)
         std::fprintf(stderr, "glm dflash: not used with MAYA_GLM_SEQS=%d - the several-conversation scheduler decodes "
                              "without it (and without the MTP block, which --dflash leaves unloaded)\n",
                      model.seq_count());
@@ -3005,12 +3026,25 @@ static int glm_pack_generate(const Options& o) {
         if (!model.mtpw_commit(w.seqs.data(), w.counts.data(), keep.data(), n, err)) return false;
         const double t_commit = trace ? std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - t_round0).count() : 0.0;
-        if (!model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
+        // the drafts: the NextN block's (queued, the next group's last part behind them, then taken), or with a
+        // DFlash drafter (mtpw_dflash) DFlash2's - the next group's last part queued first, the drafter's stream
+        // beside it on the head's GPU
+        const bool dflash_drafts = model.mtpw_dflash();
+        if (!dflash_drafts &&
+            !model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
             return false;
         if (!wflight.empty() && !win_back(wflight.front())) return false;
         {
             std::vector<int32_t> out((size_t) n * (size_t) std::max(1, D), -1);
-            if (!model.mtpw_draft_take(out.data(), err)) return false;
+            if (dflash_drafts) {
+                for (int i = 0; i < n; ++i)
+                    if (ended[(size_t) i]) nd[(size_t) i] = 0;
+                if (!model.mtpw_dflash_drafts(w.seqs.data(), n, last.data(), nd.data(), out.data(), std::max(1, D),
+                                              err))
+                    return false;
+            } else if (!model.mtpw_draft_take(out.data(), err)) {
+                return false;
+            }
             for (int i = 0; i < n; ++i) {
                 Gen& g = *w.g[(size_t) i];
                 if (ended[(size_t) i]) continue;
@@ -3357,6 +3391,7 @@ static int glm_pack_generate(const Options& o) {
             req_abl = w2.abl;
             cur_img_pos = std::move(w2.img_pos);
             cur_img_rows = std::move(w2.img_rows);
+            image_prefix_hashes.clear();
             gen_admit(w2.rid, w2.ids, w2.max_new, w2.rq);
         }
     };
@@ -3457,6 +3492,53 @@ static int glm_pack_generate(const Options& o) {
                 return;
             }
             // not interrupted by input: decode_spec ended the request (a stop, its budget, the context)
+            if (interrupted) g.pending = last;
+            else gen_finish(g);
+            gen_sweep();
+            return;
+        }
+        // alone and DFlash is the drafter (--dflash leaves the NextN block unloaded): the dflash decode stint
+        // for a request running alone - the same stint rules as the MTP spec paths above, so a second request
+        // still takes the pipelined multi-issue decode.
+        if (only != nullptr && !only->inflight && multi_spec && !step_no_spec && model.dflash_ready()) {
+            Gen& g = *only;
+            bind_ctx(g.ctx);
+            if (g.pending >= 0) {   // its last token through the token path: the next one's logits on the tail
+                if (!model.forward({g.pending}, lg, err)) {
+                    multi_fail(err);
+                    return;
+                }
+                g.pending = -1;
+            }
+            g.ready = false;
+            model.force_next(g.force);
+            g.force = -1;
+            int32_t last = -1, forced_unused = -1;
+            bool interrupted = false;
+            int64_t n_spec = 0;
+            const bool ok = model.decode_dflash(g.sp, g.max_new - g.produced, -1, -1.0f, [&](int tok) {
+                forced_unused = -1;
+                last = tok;
+                if (!gen_token(g, tok)) return false;
+                if (g.force >= 0) {
+                    model.force_next(g.force);
+                    forced_unused = g.force;
+                    g.force = -1;
+                }
+                if (input_pending()) {
+                    interrupted = true;
+                    return false;
+                }
+                return true;
+            }, n_spec, err);
+            if (forced_unused >= 0) {   // handed over, never taken: it stays the request's
+                g.force = forced_unused;
+                model.force_next(-1);
+            }
+            if (!ok) {
+                multi_fail(err);
+                return;
+            }
             if (interrupted) g.pending = last;
             else gen_finish(g);
             gen_sweep();
@@ -3943,10 +4025,14 @@ static int glm_pack_generate(const Options& o) {
                                                       (model.seq_pos(s) - b.counts[(size_t) i] + k)}));
                     }
                     std::vector<int32_t> dr((size_t) m * (size_t) std::max(1, D), -1);
+                    const bool dfl = model.mtpw_dflash();   // (DFlash2's drafts: the next group's back first)
                     if (!model.mtpw_commit(b.seqs.data(), b.counts.data(), keep.data(), m, err) ||
-                        !model.mtpw_draft_queue(b.seqs.data(), keep.data(), m, written.data(), last.data(), nd.data(),
-                                                err) ||
-                        (gi + 1 < gs.size() && !back(gs[gi + 1])) || !model.mtpw_draft_take(dr.data(), err)) {
+                        (!dfl && !model.mtpw_draft_queue(b.seqs.data(), keep.data(), m, written.data(), last.data(),
+                                                         nd.data(), err)) ||
+                        (gi + 1 < gs.size() && !back(gs[gi + 1])) ||
+                        (dfl ? !model.mtpw_dflash_drafts(b.seqs.data(), m, last.data(), nd.data(), dr.data(),
+                                                         std::max(1, D), err)
+                             : !model.mtpw_draft_take(dr.data(), err))) {
                         std::fprintf(stderr, "multi bench: %s\n", err.c_str());
                         return 1;
                     }
@@ -4618,6 +4704,7 @@ static int glm_pack_generate(const Options& o) {
             lp_ctx.clear();   // a generation saves its own state over LOGP's
             cur_img_pos.clear();
             cur_img_rows.clear();
+            image_prefix_hashes.clear();
             if (cmd == "GENI") {
                 const int64_t E = model.geometry().n_embd;
                 std::FILE* f = std::fopen(emb_path.c_str(), "rb");

@@ -14,16 +14,24 @@
 //   block's identity (MAYA_GLM_MTP_GGUF or the model's own, by tensor types) and the carrier bytes, so an entry
 //   written with another draft block is refused.  A prefix restore (n_use < n_file) zeroes the carrier.
 //
-// Portable runtime calls only (cudaMemcpy, cudaSetDevice, cudaStreamSynchronize): a HIP build compiles this file
-// through hip_compat like every src/*.cu.
+//   The runs go through slot_bounce()'s pinned ring (glm_slot_ring.hpp), as slot_load's do: each chunk is read into the
+//   next buffer and its copy queued on the part's compute stream, so the GPUs take one chunk while the next is read -
+//   across parts too.  No pinned ring: one pageable buffer and blocking copies.  MAYA_GLM_SLOT_TIMING prints the time.
+//
+// Portable runtime calls only (cudaMemcpyAsync, events, cudaSetDevice, cudaStreamSynchronize): a HIP build compiles
+// this file through hip_compat like every src/*.cu.
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_state_layout.hpp"
 
 #include "glm_fast_state.hpp"
+#include "glm_slot_ring.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -41,6 +49,7 @@ bool Glm5Model::slot_load_prefix(const std::string& path, int64_t n_file, int64_
         err = "cannot read " + path;
         return false;
     }
+    const auto t_start = std::chrono::steady_clock::now();
     const auto get = [&](void* p, size_t bytes) { return (bool) f.read((char*) p, (std::streamsize) bytes); };
     std::vector<Glm5Model*> halves;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) halves.push_back(m);
@@ -54,7 +63,14 @@ bool Glm5Model::slot_load_prefix(const std::string& path, int64_t n_file, int64_
         err = "not a prompt-cache state of this model";
         return false;
     }
-    std::vector<float> buf;
+    SlotRing ring(slot_bounce());
+    double t_read = 0;
+    const auto fail = [&](const char* why) {
+        (void) ring.wait_all();   // (no copy may still read a buffer the next call reuses)
+        cudaSetDevice(dev_);
+        err = why;
+        return false;
+    };
     for (Glm5Model* m : halves) {
         if (m->fast_ == nullptr) {
             err = "no fast path";
@@ -81,31 +97,31 @@ bool Glm5Model::slot_load_prefix(const std::string& path, int64_t n_file, int64_
             }
         }
         cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+        cudaStreamSynchronize(m->fast_->cs);   // (only this part's own work: the other parts' copies run on)
         for (size_t i = 0; i < runs.size(); ++i) {
-            constexpr int64_t kChunk = (int64_t) 16 << 20;   // floats
-            for (int64_t at = 0; at < use[i].second; at += kChunk) {
-                const int64_t c = std::min(kChunk, use[i].second - at);
-                buf.resize((size_t) c);
-                if (!get(buf.data(), (size_t) c * sizeof(float)) ||
-                    cudaMemcpy(dsa_run_ptr(m->lay_, m->kv_, m->state_, use[i].first) + at, buf.data(),
-                               (size_t) c * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {   // (L1-6: or a host copy)
-                    cudaGetLastError();
-                    cudaSetDevice(dev_);
-                    err = "the state did not read back";
-                    return false;
-                }
+            float* const dst = dsa_run_ptr(m->lay_, m->kv_, m->state_, use[i].first);   // (L1-6: or a host copy)
+            for (int64_t at = 0; at < use[i].second; at += kSlotBufFloats) {
+                const int64_t c = std::min(kSlotBufFloats, use[i].second - at);
+                const int b = ring.take();
+                bool ok = ring.wait(b);
+                const auto tr = std::chrono::steady_clock::now();
+                ok = ok && get(ring.buf(b), (size_t) c * sizeof(float));
+                t_read += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+                if (!ok || !ring.copy(b, dst + at, ring.buf(b), (size_t) c * sizeof(float), m->fast_->cs))
+                    return fail("the state did not read back");
             }
             f.seekg((std::streamoff) ((runs[i].second - use[i].second) * (int64_t) sizeof(float)), std::ios::cur);
-            if (!f) {
-                cudaSetDevice(dev_);
-                err = "the state file is short";
-                return false;
-            }
+            if (!f) return fail("the state file is short");
         }
-        m->kv_stream_reset_maps();   // L1-6 KV streaming: the slots held the other conversation's rows
+        m->kv_stream_reset_maps();   // L1-6 KV streaming: the slots held the other conversation's rows (on cs: after the copies)
         m->snap_pos_ = n_use;
     }
+    if (!ring.wait_all()) return fail("the state did not read back");
+    if (getenv("MAYA_GLM_SLOT_TIMING"))
+        std::fprintf(stderr, "glm slots: prefix load %lld of %lld positions - %.0f ms (read %.0f ms, copy wait %.0f ms, %s)\n",
+                     (long long) n_use, (long long) n_file,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count(),
+                     t_read, ring.t_wait, ring.page.empty() ? "overlapped" : "pageable, serial");
     // B15.3: the MTP1 carrier trailer holds h_{n_file - 1}: it stands only for a whole-entry restore
     mtp_slot_get(f, n_file, n_use == n_file);
     cudaSetDevice(dev_);

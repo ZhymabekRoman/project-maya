@@ -265,8 +265,10 @@ void mla_q_abs(const float* q, int64_t q_stride, const uint16_t* wk_b, int n_hea
 bool mla_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int qk_nope,
                 int kv_lora, float* ctx, cudaStream_t s, bool lat_q8);
 /// mla_attend of T tokens in a few launches (up to kMlaTokMax tokens each; the tensor-core attention: NVIDIA sm_80+,
+/// and on Volta the v70 rows kernel for T > 1 - the verify window's batched call; a single token keeps mla_decode_v70;
 /// kv_lora 512): token t's q_abs at q_abs + t * q_stride, its n_sel[t] cells at cells + t * c_stride, its ctx at
-/// ctx + t * ctx_stride - each token's sums mla_attend's bit for bit.  false: not available here (mla_attend per token)
+/// ctx + t * ctx_stride - each token's sums mla_attend's bit for bit on sm_80, mla()'s v70 arithmetic to rounding on
+/// Volta.  false: not available here (mla_attend per token)
 constexpr int kMlaTokMax = 8;
 bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat, const int* cells, int64_t c_stride,
                       const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
@@ -274,8 +276,9 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
 /// mla_attend_batch for tokens of DIFFERENT sequences (the batched rows of several conversations): token t's latents at
 /// lat[t] and its n_sel[t] cells at cells[t] (each its own cache: the resident rows, or a streamed layer's slot rows),
 /// the partials in the caller's `part` (mla_rows_part_floats() a token, room for part_tokens tokens: launches of
-/// min(part_tokens, kMlaTokMax) tokens) - each token's sums mla_attend's bit for bit.  false: not available here
-/// (mla_rows_ok), nothing launched
+/// min(part_tokens, kMlaTokMax) tokens).  On sm_80 each token's sums are mla_attend's bit for bit; on Volta
+/// (mla_rows_ok's v70 tier) they are mla()'s v70 arithmetic to rounding, the rows' splits being their own 16 slots.
+/// false: not available here (mla_rows_ok), nothing launched
 size_t mla_rows_part_floats(int n_head, int kv_lora);
 bool mla_rows_ok(int kv_lora);
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
@@ -304,6 +307,9 @@ constexpr int kSpares = 3;
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
     const uint8_t* helper_owned = nullptr;      // optional GLM helper ownership, checked before primary admission
+    const unsigned long long* helper_ptr = nullptr; // optional [n_keys] helper device pointers (HIP peer mailbox)
+    void* peer_req = nullptr;                   // optional coherent PeerReq* for direct GPU-to-GPU helper dispatch
+    const void* peer_xq = nullptr;              // optional block_q8_1* activation for direct GPU-to-GPU helper dispatch
     int n_keys = 0;                            // N = n_layers * n_expert
     unsigned long long* scratch = nullptr;     // [8] VRAM slots for fetched experts that could not be promoted
     unsigned long long* plan_ptr = nullptr;    // [8]
@@ -342,6 +348,11 @@ struct MoeDev {
     // (1 moe_wait, 2 the CPU lane's answer, 3 a deferred CPU answer, 4 a rows step's CPU answer, 5 wait_fetch), [2] the
     // seq it waited for, [3] the seq it saw.  Only written when a wait times out (~25-60 s): the stall report reads it
     unsigned int* wait_diag = nullptr;
+    // MAYA_GLM_DEFER_TAIL (tail deferral): a route's CPU-lane experts whose weight ranks defer_from or later among its k
+    // experts are answered into defer_ans instead of cpu_ans, and added one layer later (moe_defer_wait_streams).  The
+    // route kernel copies defer_from into the request; 0 = off (the request's whole CPU part goes to cpu_ans, as before)
+    int defer_from = 0;
+    const void* defer_ans = nullptr;           // host-mapped CpuAnswer (device pointer); pad[0] = experts in it
 };
 /// The widest residual the host-mapped routing structs below carry (glm5-next 4096, glm-dsa 6144).
 constexpr int kMaxEmbd = 8192;
@@ -388,8 +399,25 @@ struct MoeRequest {
     int win_rows;                // ... a batched rows step's group instead (MAYA_GLM_GROUP_EXPERTS): win the row,
     int pad_;                    //     win_n the rows; their CPU lanes merged on this part's own pool
                                  // pad_: a provisional route's (serial << 4) | t (ProvLog below; 0: not one)
+    int defer_from;              // MoeDev::defer_from of the route (tail deferral; 0: off)
+    int pad2_;
     float x[kMaxEmbd];           // the FFN input, written only when cpu_mask != 0
 };
+/// Tail deferral (MAYA_GLM_DEFER_TAIL): which of a route's CPU-lane experts (cpu_mask, entries 0..k-1) go to the
+/// deferred answer - those whose weight ranks defer_from or later among all k entries (rank 0 = the heaviest; ties by
+/// entry order).  defer_from <= 0 or >= k: none.
+__host__ __device__ inline unsigned int defer_tail_mask(const float* w, unsigned int cpu_mask, int k, int defer_from) {
+    if (defer_from <= 0 || defer_from >= k || k > 8) return 0u;
+    unsigned int m = 0u;
+    for (int i = 0; i < k; ++i) {
+        if (!((cpu_mask >> i) & 1u)) continue;
+        int rank = 0;
+        for (int j = 0; j < k; ++j)
+            if (w[j] > w[i] || (w[j] == w[i] && j < i)) ++rank;
+        if (rank >= defer_from) m |= 1u << i;
+    }
+    return m;
+}
 /// A ring sized from the model (fast_setup on HIP): each entry MoeRequest's fields + n_embd floats of x (rounded up to
 /// its alignment), as many entries as a decode round routes (every layer once + a verify window's drafts) as a power of
 /// two, kRingMinEntries (v1.1.56's 64) .. kRingSize.  The device writes every route's x to its entry: on the gfx1151
@@ -443,6 +471,10 @@ inline int win_scratch_slots() {
     }();
     return n;
 }
+/// Tail deferral (MAYA_GLM_DEFER_TAIL): the previous route's deferred CPU-lane answer (d.defer_ans, for the seq in
+/// d.cpu_seq; none: 0), added to the streams it would have reached - R[j] += post[j] * part.  Nothing when the route
+/// sent nothing to the host or deferred none of it.
+void moe_defer_wait_streams(const MoeDev& d, int n_embd, const float* post, float* R, int hc, cudaStream_t s);
 void moe_route(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
                int layer, const float* x, int n_embd, const MoeDev& d, const float* sh_gate, const float* sh_up,
                float sh_limit, int n_ff_sh, void* sh_hq, cudaStream_t s, const float* pred_logits = nullptr,
