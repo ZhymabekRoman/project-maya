@@ -4877,6 +4877,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             rq->win = a.win;
             rq->win_n = a.win_n;
             rq->win_rows = a.win_rows;
+            rq->defer_from = 0;
             __threadfence_system();
             rq->seq = seq;
             __threadfence_system();
@@ -5277,6 +5278,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             q->win_rows = a.win_rows;
             q->pad_ = a.prov != nullptr ? (int) ((((unsigned int) a.prov[0] & kProvSerMask) << 4) | (unsigned int) a.prov_t) : 0;   // (ProvLog)
             q->skip_mask = s_skip;
+            q->defer_from = a.d.defer_from;   // (tail deferral)
+            q->pad2_ = 0;
             q->pf_n = s_npf;
             rq->layer = a.layer;
         } else if (tid >= 32 && tid < 40) {
@@ -5309,6 +5312,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         q->win_rows = a.win_rows;
         q->pad_ = a.prov != nullptr ? (int) ((((unsigned int) a.prov[0] & kProvSerMask) << 4) | (unsigned int) a.prov_t) : 0;   // (ProvLog)
         q->skip_mask = s_skip;
+        q->defer_from = a.d.defer_from;   // (tail deferral)
+        q->pad2_ = 0;
         for (int i = 0; i < 8; ++i) {
             const bool on = i < a.k;   // (the entries past k as the host never reads them: zero)
             q->ids[i] = on ? s_ids[i] : 0;
@@ -5424,6 +5429,34 @@ __global__ void moe_cpu_wait_streams_kernel(MoeDev d, int n_embd, const float* p
         __threadfence_system();
     }
     __syncthreads();
+    for (int e = tid; e < n_embd; e += blockDim.x) {
+        const float v = ((volatile const CpuAnswer*) r)->part[e];
+        for (int j = 0; j < hc; ++j) R[(size_t) j * n_embd + e] += s_post[j] * v;
+    }
+}
+
+// tail deferral (MAYA_GLM_DEFER_TAIL): the previous route's deferred answer (defer_ans, same seq as its cpu_seq), added
+// to the streams its layer's FFN write reached - R[j] += post[j] * part.  The host answers every route that asked for
+// deferral, with pad[0] = 0 when it deferred nothing: then nothing is added
+__global__ void moe_defer_wait_streams_kernel(MoeDev d, int n_embd, const float* post, float* R, int hc) {
+    __shared__ unsigned int s_need, s_n;
+    __shared__ float s_post[8];
+    const int tid = threadIdx.x;
+    if (tid == 0) s_need = *d.cpu_seq;
+    if (tid < hc) s_post[tid] = post[tid];
+    __syncthreads();
+    if (s_need == 0) return;
+    const CpuAnswer* r = (const CpuAnswer*) d.defer_ans;
+    if (tid == 0) {
+        const long long t0 = clock64();
+        while (r->seq != s_need) {
+            if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 3u, s_need, r->seq); break; }
+        }
+        __threadfence_system();
+        s_n = ((volatile const CpuAnswer*) r)->pad[0];
+    }
+    __syncthreads();
+    if (s_n == 0u) return;
     for (int e = tid; e < n_embd; e += blockDim.x) {
         const float v = ((volatile const CpuAnswer*) r)->part[e];
         for (int j = 0; j < hc; ++j) R[(size_t) j * n_embd + e] += s_post[j] * v;
@@ -8372,6 +8405,12 @@ void moe_cpu_wait_streams(const MoeDev& d, int n_embd, const float* post, float*
     if (d.cpu_seq == nullptr) return;
     moe_cpu_wait_streams_kernel<<<1, 1024, 0, s>>>(d, n_embd, post, R, hc);
     launch_check("moe_cpu_wait_streams");
+}
+
+void moe_defer_wait_streams(const MoeDev& d, int n_embd, const float* post, float* R, int hc, cudaStream_t s) {
+    if (d.cpu_seq == nullptr || d.defer_ans == nullptr) return;
+    moe_defer_wait_streams_kernel<<<1, 1024, 0, s>>>(d, n_embd, post, R, hc);
+    launch_check("moe_defer_wait_streams");
 }
 
 void moe_cpu_wait(const MoeDev& d, int n_embd, float* out, cudaStream_t s) {

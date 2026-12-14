@@ -17,6 +17,7 @@
 // resident experts are excluded, and every other layer's slots are untouched.
 #include "glm_fast_state.hpp"
 #include "glm_slot_ring.hpp"
+#include "glm_defer_tail.hpp"   // MAYA_GLM_DEFER_TAIL
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "glm_dsa_fast.hpp"   // glm-dsa B2.4
 #include "glm_residual.hpp"   // glm-dsa B2.3
@@ -5563,6 +5564,13 @@ void Glm5Model::fast_destroy() {
     if (F->spec_skip_d) cudaFree(F->spec_skip_d);
     if (F->prov_d) cudaFree(F->prov_d);           // (provisional routes)
     if (F->defer_post) cudaFree(F->defer_post);   // (MAYA_GLM_DEFER_CPU)
+    if (F->tail_routes.load() > 0) {   // (MAYA_GLM_DEFER_TAIL)
+        const uint64_t r = F->tail_routes.load(), e = F->tail_cpu_experts.load(), d = F->tail_experts.load();
+        std::fprintf(stderr, "glm defer tail: CUDA%d %llu routes, %llu of their %llu CPU-lane experts (%.1f%%) added "
+                             "one layer late\n", dev_, (unsigned long long) r, (unsigned long long) d,
+                     (unsigned long long) e, e > 0 ? 100.0 * (double) d / (double) e : 0.0);
+    }
+    if (F->defer_ans_h) cudaFreeHost(F->defer_ans_h);   // (MAYA_GLM_DEFER_TAIL)
     if (F->timing && F->ah_routes > 0) {
         std::string ov;
         for (int d = 0; d < F->n_ahead; ++d)
@@ -6636,7 +6644,29 @@ void Glm5Model::fast_service() {
             // a verify window's token answers into its own slot (the device waits for them at the layer's end)
             gf::CpuAnswer* ans = F->cpu_ans_h;
             if (rq->win > 0 && rq->win < 16 && F->win.ans_h[rq->win] != nullptr) ans = F->win.ans_h[rq->win];
-            if (F->helper.device() >= 0) {
+            // MAYA_GLM_DEFER_TAIL: the route asked for its light CPU-lane experts to be answered apart (the device adds
+            // them one layer later).  Only the plain lone-token lane below splits; any other path answers the deferred
+            // slot empty first, so the device's deferred wait never waits on a route that deferred nothing
+            const bool tail = rq->defer_from > 0 && F->defer_ans_h != nullptr;
+            const bool tail_split = tail && F->helper.device() < 0 && !(rq->win_n > 0 && F->win_lane[0] != nullptr &&
+                                                                       F->win_lane[1] != nullptr);
+            if (tail && !tail_split) glmfast::tail_answer_empty(F->defer_ans_h, next);
+            if (tail_split) {
+                const glmfast::TailSplit ts = glmfast::tail_split(rq->cpu_src, rq->w, cm, g.n_exp_used, rq->defer_from);
+                const int nn = ts.nn, nl = ts.nl;
+                glmfast::tail_answer(ans, F->defer_ans_h, next, g.n_embd, ts,
+                                     [&](int n, const uint8_t* const* b, const float* w2, float* out) {
+                                         fast_cpu_experts(rq->layer, n, b, w2, rq->x, out);
+                                     });
+                F->cpu_experts.fetch_add((uint64_t) (nn + nl), std::memory_order_relaxed);
+                F->cpu_routes.fetch_add((uint64_t) ((nn > 0) + (nl > 0)), std::memory_order_relaxed);
+                F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0).count(),
+                                    std::memory_order_relaxed);
+                F->tail_routes.fetch_add(1, std::memory_order_relaxed);
+                F->tail_cpu_experts.fetch_add((uint64_t) (nn + nl), std::memory_order_relaxed);
+                F->tail_experts.fetch_add((uint64_t) nl, std::memory_order_relaxed);
+            } else if (F->helper.device() >= 0) {
                 const auto& ly = F->L[(size_t) rq->layer];
                 std::fill_n(ans->part, g.n_embd, 0.0f);
                 if (F->helper_overlap) {
@@ -7920,6 +7950,9 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_n = F->pf_n_buf[il & 1];
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
+    // MAYA_GLM_DEFER_TAIL: fast_layers asked this route to answer its light CPU-lane experts apart (fast_layers adds
+    // them after the next layer's mixer)
+    if (moe_defer_tail_ > 0 && lane) md.defer_from = moe_defer_tail_;
 #if defined(MAYA_USE_HIP)
     if (F->win.peer_route_active) {
         maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
@@ -8150,6 +8183,51 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     bool deferred = false;   // the previous layer's CPU answer is still out
     const bool peer_mb = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
                          n_parts_ == 1 && F->win.pipe_t < 0 && !F->spec_gate && !dumps && !defer;
+    // MAYA_GLM_DEFER_TAIL=<n> (LOSSY, opt-in; KTransformers' expert deferral, the light experts only): of a MoE layer's
+    // CPU-lane experts, those whose routing weight ranks n or later among the route's k are added after the NEXT layer's
+    // mixer, like MAYA_GLM_DEFER_CPU's whole answer - the GPU waits only for the heavy ones and the CPU computes the
+    // light ones while the next layer's attention runs.  MAYA_GLM_DEFER_TAIL_FROM=<layer>: only from that layer on
+    // (GLM-5.3's early layers notice a missing expert most).  Every part of a split defers; a part's last layer and the
+    // draft block never do, so nothing deferred crosses a hop.  The launches are the same at every token (the device
+    // skips a wait whose route deferred nothing), so the decode graphs (MAYA_GLM_KDA_GRAPH) stay on.  The lone-token
+    // decode only: a verify window, the two-half decode's cancel gate, the expert helper, tensor parallel, an ablation
+    // and MAYA_GLM_DEFER_CPU (which defers everything) keep the plain wait.
+    static const int tail_n = [] {
+        const char* v = getenv("MAYA_GLM_DEFER_TAIL");
+        return v != nullptr ? std::max(0, std::min(7, std::atoi(v))) : 0;
+    }();
+    static const int tail_from = [] {
+        const char* v = getenv("MAYA_GLM_DEFER_TAIL_FROM");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    const bool tail = tail_n > 0 && tail_n < g.n_exp_used && defer_lvl == 0 && F->cpu_plan != 0ull && !F->all_resident &&
+                      F->helper.device() < 0 && !tp_on() && F->win.pipe_t < 0 && !F->spec_gate && !ablating() &&
+                      !peer_mb;
+    if (tail && F->defer_post == nullptr && cudaMalloc(&F->defer_post, 8 * sizeof(float)) != cudaSuccess) {
+        err = "glm fast: the deferred post weights did not allocate";
+        return false;
+    }
+    if (tail && F->defer_ans_h == nullptr) {
+        void* hp = nullptr;
+        void* dp = nullptr;
+        if (cudaHostAlloc(&hp, sizeof(gf::CpuAnswer), cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) {
+            if (hp != nullptr) cudaFreeHost(hp);
+            err = "glm fast: the deferred CPU answer did not allocate";
+            return false;
+        }
+        std::memset(hp, 0, sizeof(gf::CpuAnswer));
+        F->md.defer_ans = dp;
+        F->defer_ans_h = (gf::CpuAnswer*) hp;   // (the service thread reads it only for routes queued after this)
+        std::fprintf(stderr, "glm defer tail: CUDA%d defers the CPU-lane experts from weight rank %d on, layers %d.. "
+                             "(lossy, MAYA_GLM_DEFER_TAIL)\n", dev_, tail_n, std::max(tail_from, l0_));
+    }
+    // the layer whose light CPU-lane experts this decode defers (fixed per layer, so a graph captures the same launches)
+    const auto tail_layer = [&](int il) -> bool {
+        if (!tail || il < l0_ || il + 1 >= l1_ || il < tail_from || il == mtp_il_) return false;
+        const auto& L2 = F->L[(size_t) il];
+        return L2.moe && !L2.exl3 && F->cpu_fmt[(size_t) il].n_ff > 0;
+    };
 #if defined(MAYA_USE_HIP)
     const bool peer_route_on = peer_mb && maya::kernels::glm_hip_mb::route_enabled() &&
                                F->peer_base_seq_d != nullptr && F->helper_ptr_d != nullptr &&
@@ -8308,6 +8386,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             deferred = false;
             if (F->prof_on) F->mark("moe_cpu_wait");
         }
+        if (il > l0_ && tail_layer(il - 1)) {   // the previous layer's light CPU-lane experts (MAYA_GLM_DEFER_TAIL)
+            gf::moe_defer_wait_streams(F->md, g.n_embd, F->defer_post, Rc, g.hc, s);
+            if (F->prof_on) F->mark("moe_defer_wait");
+        }
         // ---- the FFN-side read (fused with the mixer's write)
         const auto ffn_body = [&]() -> bool {
             gf::HcArgs hf = h;
@@ -8346,10 +8428,14 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (F->prof_on) F->mark("dense_down_mv");
             } else {
                 const bool def = defer && il + 1 < l1_ && F->cpu_fmt[(size_t) il].n_ff > 0;
-                if (!fast_moe(il, pf_pending, err, !def)) return false;
-                if (def) {   // this layer's FFN-side post weights (the next read overwrites them)
+                const bool tdef = tail_layer(il);
+                moe_defer_tail_ = tdef ? tail_n : 0;
+                const bool moe_ok = fast_moe(il, pf_pending, err, !def);
+                moe_defer_tail_ = 0;
+                if (!moe_ok) return false;
+                if (def || tdef) {   // this layer's FFN-side post weights (the next read overwrites them)
                     cudaMemcpyAsync(F->defer_post, F->post, 8 * sizeof(float), cudaMemcpyDeviceToDevice, s);
-                    deferred = true;
+                    deferred = def;
                 }
             }
             if (tp_on()) {

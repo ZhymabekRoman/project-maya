@@ -53,6 +53,13 @@ if(MAYA_BUILD_TESTS)
                                ${_maya_gpu_include_directories})
     target_link_libraries(glm_cpu_lend_test PRIVATE maya_engine)
     add_test(NAME glm_cpu_lend_test COMMAND glm_cpu_lend_test)
+    # CPU: MAYA_GLM_DEFER_TAIL's host side - the tail mask, the heavy / light split, heavy + tail against the whole CPU
+    # part on real experts, and the service thread's two answers against the device's two waits (two host threads)
+    add_executable(glm_defer_tail_test tests/glm_dsa/glm_defer_tail_test.cpp)
+    target_include_directories(glm_defer_tail_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+                               ${_maya_gpu_include_directories})
+    target_link_libraries(glm_defer_tail_test PRIVATE maya_kernels_cpu)
+    add_test(NAME glm_defer_tail_test COMMAND glm_defer_tail_test)
   endif()
 
   if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET maya_engine)
