@@ -397,7 +397,7 @@ LINE_PATCH = {
          "if (maya::sycl_compat::glm::plain_tier_on()) return false;"),
         (671, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
          "const cudaError_t e = maya::sycl_compat::glm::tier_alloc(p, bytes, flags);"),
-        (679, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
+        (746, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
         (5611, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
         (2462, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
         # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)
@@ -408,7 +408,7 @@ LINE_PATCH = {
          "maya::sycl_compat::glm::same_adapter(desc, prop)"),
         (192, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
         # (a disk miss's chunks sent on as they land: the fetch kernel would poll the host for each - off unless asked)
-        (6539, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
+        (6614, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
         (190, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
         (191, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
         (8815, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
