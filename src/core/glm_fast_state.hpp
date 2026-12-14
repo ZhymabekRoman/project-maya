@@ -922,6 +922,10 @@ struct Glm5Model::FastState {
         return true;
     }
     std::vector<uint32_t> cnt;   // il * n_expert + e -> LFU count (aged), over both tiers
+    // MAYA_GLM_PIN_HOT (opt-in): il * n_expert + e -> 1 for a hot expert the warm-up pinned in VRAM - never a
+    // victim of the spare refill, the background demotions or a prompt's lending (empty: nothing pinned)
+    std::vector<uint8_t> pinned;
+    bool is_pinned(size_t key) const { return key < pinned.size() && pinned[key] != 0; }
     // ... and the long memory: routes per key across sessions (expert_usage.txt), halved when one passes 2^30 -
     // the warm-up fills the tiers in its order (this user's experts first)
     std::vector<uint32_t> usage;

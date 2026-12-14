@@ -2223,7 +2223,8 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
 #endif
             if (!skip_reloc)
                 for (int s = 0; s < P.n_main; ++s)
-                    if (P.st[(size_t) s] == FastState::kResident && P.key[(size_t) s] >= 0)
+                    if (P.st[(size_t) s] == FastState::kResident && P.key[(size_t) s] >= 0 &&
+                        !F->is_pinned((size_t) il * NE + P.key[(size_t) s]))   // (MAYA_GLM_PIN_HOT: never moved over)
                         cold.push_back({(uint64_t) F->cnt[(size_t) il * NE + P.key[(size_t) s]], s});
             std::sort(cold.begin(), cold.end(), [&](const auto& a, const auto& b) {
                 return a.first != b.first ? a.first < b.first : P.tick[(size_t) a.second] < P.tick[(size_t) b.second];
