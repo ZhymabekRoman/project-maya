@@ -322,6 +322,22 @@ static std::vector<std::pair<int, std::vector<int>>> cpu_l3_groups() {
     return out;
 }
 
+// One NUMA node cut into many L3 domains (EPYC / Threadripper CCXs in NPS1: a 7532 has 16 of 2 cores, on 8 CCDs, each
+// CCD with its own link to the memory controllers): the parts of a split then take their cores from every domain in
+// turn (part_cpus) instead of a run of whole CCDs each - a part's lane reads through every CCD's link, not half of
+// them (DS4's lane order, EPYC 7452: spread over the CCXs +9.8%, 95 -> 113 GB/s with 22 threads), and its pool is
+// pinned by default there (MAYA_GLM_CPU_PIN).  MAYA_GLM_PIN_SPREAD=0: runs of whole cores, as before; 1: spread
+// whenever there are 2+ domains.  The default needs 4+ domains (a 2-CCD Ryzen keeps its runs, as measured, #77)
+static bool l3_spread_host() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_PIN_SPREAD");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        const size_t need = v != nullptr && v[0] != '\0' ? 2 : 4;
+        return cpu_l3_groups().size() >= need;
+    }();
+    return on;
+}
+
 // a CPU's physical core (package, core id): its SMT siblings share it
 static std::pair<int, int> cpu_core(int cpu) {
     int pkg = cpu, core = cpu;
@@ -385,6 +401,34 @@ static std::vector<int> part_cpus(int part, int n, const std::vector<int>& gpu_n
         cores.back().push_back(by_core[i].second);
     }
     std::vector<int> out;
+    if (l3_spread_host()) {
+        // every L3 domain's cores dealt out in turn, the deal shifted a domain each so odd counts even out
+        // (EPYC 7532, two parts: one core of each of the 16 CCXs a part)
+        std::vector<int> l3_of(CPU_SETSIZE, -1);
+        for (const auto& lg : cpu_l3_groups())
+            for (int c : lg.second)
+                if (c >= 0 && c < CPU_SETSIZE) l3_of[(size_t) c] = lg.first;
+        std::vector<std::vector<size_t>> dom;   // cores (indices into `cores`) by domain, in core order
+        std::vector<int> dom_id;
+        for (size_t j = 0; j < cores.size(); ++j) {
+            const int d = l3_of[(size_t) cores[j][0]];
+            const auto it = std::find(dom_id.begin(), dom_id.end(), d);
+            if (it == dom_id.end()) {
+                dom_id.push_back(d);
+                dom.push_back({j});
+            } else {
+                dom[(size_t) (it - dom_id.begin())].push_back(j);
+            }
+        }
+        if (dom.size() >= 2) {
+            size_t turn = 0;
+            for (const auto& dc : dom)
+                for (size_t j : dc)
+                    if ((turn++) % (size_t) k == (size_t) slot) out.insert(out.end(), cores[j].begin(), cores[j].end());
+            std::sort(out.begin(), out.end());
+            if (!out.empty()) return out;
+        }
+    }
     const size_t a = cores.size() * (size_t) slot / (size_t) k, b = cores.size() * (size_t) (slot + 1) / (size_t) k;
     for (size_t j = a; j < b; ++j) out.insert(out.end(), cores[j].begin(), cores[j].end());
     std::sort(out.begin(), out.end());
@@ -403,7 +447,11 @@ static int numa_node_cpus() {
 // on one node, 72.7 GB on the other, each expert on ONE of them), and the CPU lane reads every expert with all its
 // threads through that node's memory controllers only (2-socket Xeon, Q3_K experts, 44 threads: 216 us an expert
 // node-local, 152 us interleaved).  Mapped, so the device reads its host pointers as it does cudaHostAlloc's.
-// nullptr: one node, MAYA_GLM_NUMA=0, no host-pointer access for registered memory, or a failure.
+// One node (a 1-socket EPYC in NPS1): the same mmap + transparent huge pages + cudaHostRegister, without the
+// interleave - cudaHostAlloc hands out 4 KB pages, and the CPU lane reads those 6-8% slower than huge ones.
+// MAYA_GLM_HUGE_TIER=0 keeps cudaHostAlloc there.
+// nullptr: MAYA_GLM_NUMA=0, one node with MAYA_GLM_HUGE_TIER=0, no host-pointer access for registered memory, or a
+// failure.
 // MAYA_GLM_ROW_HALVES=1 (Part 8 Opt 09, ported): ROW halves - each RAM-tier slot keeps its layout ([gate | up | down],
 // contiguous for the device, the warm-up and the prompt path) but its pages alternate nodes: gate rows [0, n_ff/2), up
 // rows [0, n_ff/2) and down rows [0, n_embd/2) on the first node, the other halves on the second.  The CPU lane then
@@ -456,7 +504,9 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr) {
 #ifdef __linux__
     const char* v = getenv("MAYA_GLM_NUMA");
     const auto nodes = numa_nodes();
-    if ((v != nullptr && std::atoi(v) == 0) || nodes.size() < 2) return nullptr;
+    const bool one_node = nodes.size() < 2;
+    const char* ht = getenv("MAYA_GLM_HUGE_TIER");
+    if ((v != nullptr && std::atoi(v) == 0) || (one_node && ht != nullptr && std::atoi(ht) == 0)) return nullptr;
     int dev = 0, ok = 0;
     cudaGetDevice(&dev);
     if (cudaDeviceGetAttribute(&ok, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess || !ok) {
@@ -468,7 +518,7 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr) {
     unsigned long mask[4] = {0, 0, 0, 0};
     for (int n : nodes) mask[n / 64] |= 1ul << (n % 64);
     static const bool halves = getenv("MAYA_GLM_ROW_HALVES") != nullptr && std::atoi(getenv("MAYA_GLM_ROW_HALVES")) != 0;
-    if (halves && rl != nullptr) {
+    if (halves && rl != nullptr && !one_node) {
         // 4 KB pages (a 2 MB page would span both halves); each range preferred on its node: a full node spills
         const size_t pg = 4096, gh = rl->gu / 2, dh = (rl->blob - rl->doff) / 2;
         const bool aligned = rl->stride % pg == 0 && rl->gu % (2 * pg) == 0 && rl->doff % pg == 0 && dh % pg == 0 &&
@@ -544,11 +594,13 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr) {
         }
         std::fclose(bf);
     }
-    if (!huge_known || huge_free >= bytes + ((size_t) 1 << 30)) madvise(p, bytes, MADV_HUGEPAGE);
+    const bool huge = !huge_known || huge_free >= bytes + ((size_t) 1 << 30);
+    if (huge) madvise(p, bytes, MADV_HUGEPAGE);
     // (the registration faults the pages in, one thread: faulting them from 16 threads first started ~40 s sooner but
     // left fewer huge pages - the CPU lane read its experts 6-8% slower, 2-socket Xeon 6152)
     // fault in before registering: cudaHostRegister holds the driver lock, stalling other parts' copies
-    if (syscall(SYS_mbind, p, bytes, 3 /* MPOL_INTERLEAVE */, mask, (unsigned long) (sizeof mask * 8), 0u) != 0) {
+    if (!one_node &&
+        syscall(SYS_mbind, p, bytes, 3 /* MPOL_INTERLEAVE */, mask, (unsigned long) (sizeof mask * 8), 0u) != 0) {
         munmap(p, bytes);
         return nullptr;
     }
@@ -557,6 +609,21 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr) {
         cudaGetLastError();
         munmap(p, bytes);
         return nullptr;
+    }
+    if (one_node) {
+        // (whether its pages came out huge: AnonHugePages counts the whole system)
+        long long ahp_kb = -1;
+        if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof line, mi))
+                if (std::sscanf(line, "AnonHugePages: %lld kB", &ahp_kb) == 1) break;
+            std::fclose(mi);
+        }
+        std::fprintf(stderr, "glm fast: CUDA%d RAM arena %.2f GB mapped + registered on one node (%s; AnonHugePages "
+                             "%.1f GB system-wide)\n",
+                     dev, bytes / 1073741824.0,
+                     huge ? "transparent huge pages asked" : "4 KB pages: too few free 2 MB blocks",
+                     ahp_kb >= 0 ? ahp_kb / 1048576.0 : 0.0);
     }
     return p;
 #else
@@ -1915,7 +1982,13 @@ bool Glm5Model::fast_setup(std::string& err) {
         {
             static std::atomic<bool> dropped{false};
             const char* dc = getenv("MAYA_GLM_DROP_CACHE");
-            if ((dc == nullptr || std::atoi(dc) != 0) && numa_nodes().size() >= 2 && !dropped.exchange(true)) {
+            // (one node: also before the huge-page tier, numa_pinned - a cached GGUF holds the free 2 MB blocks the
+            // tier's transparent huge pages need, and they are counted before it maps; MAYA_GLM_HUGE_TIER=0 skips it)
+            const char* ht = getenv("MAYA_GLM_HUGE_TIER");
+            const char* nv = getenv("MAYA_GLM_NUMA");
+            const bool huge_1n = (ht == nullptr || std::atoi(ht) != 0) && (nv == nullptr || std::atoi(nv) != 0);
+            if ((dc == nullptr || std::atoi(dc) != 0) && (numa_nodes().size() >= 2 || huge_1n) &&
+                !dropped.exchange(true)) {
                 for (const Shard& sh : pack_shards_)
                     if (sh.fd >= 0) posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
             }
@@ -4383,7 +4456,9 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     std::vector<int> pin_cpus;
     int pin_node = -1;
     const char* pin_env = getenv("MAYA_GLM_CPU_PIN");
-    const bool pin = pin_env != nullptr && pin_env[0] ? std::atoi(pin_env) != 0 : numa_nodes().size() >= 2;
+    // (one node of many L3 domains - an EPYC in NPS1: pinned too, the parts' cores dealt over the CCXs, l3_spread_host)
+    const bool pin = pin_env != nullptr && pin_env[0] ? std::atoi(pin_env) != 0
+                                                      : numa_nodes().size() >= 2 || l3_spread_host();
     if (n_parts_ >= 2 && !shared && threads > 0 && pin) {
         std::vector<int> gpu_node;
         for (int d : split_devs_) gpu_node.push_back(gpu_numa_node(d));

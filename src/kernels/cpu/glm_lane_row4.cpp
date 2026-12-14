@@ -137,8 +137,9 @@ bool type_on(int type) {
     return type >= 0 && type < 32 && ((g_types.load(std::memory_order_relaxed) >> type) & 1u) != 0;
 }
 
-// AMD Zen / Zen+ (CPUID family 17h, models below 30h, where Zen 2 begins): the CPUs whose default is the auto mode
-// (the numbers are further down)
+// AMD Zen, Zen+ and Zen 2 (CPUID family 17h): the CPUs whose default is the auto mode (the numbers are further down).
+// Zen 2 runs 256-bit operations whole, so the kernel may win there - but nothing measured it on one, and the timing
+// settles it per type for 40-130 ms once (an EPYC 7532 lane sat on the kernel unmeasured before)
 bool cpu_zen() {
     static const bool zen = [] {
         unsigned v[4] = {0, 0, 0, 0}, r[4] = {0, 0, 0, 0};
@@ -156,7 +157,8 @@ bool cpu_zen() {
         const unsigned base = (r[0] >> 8) & 0xFu;
         const unsigned family = base + (base == 0xFu ? (r[0] >> 20) & 0xFFu : 0u);
         const unsigned model = (((r[0] >> 16) & 0xFu) << 4) | ((r[0] >> 4) & 0xFu);
-        return family == 0x17u && model < 0x30u;
+        (void) model;
+        return family == 0x17u;
     }();
     return zen;
 }
@@ -191,7 +193,7 @@ int env_mode() {
 // The rows have to come from RAM, as an expert's do: in the cache the kernels look better against the dot than they
 // are from RAM (the i5's performance core: IQ4_XS 1.15x in 1 MB, 0.94x from RAM).  So twice the largest L3
 // where Linux names its size, within 32 .. 256 MB; 32 MB elsewhere.
-// Where the default is this auto mode: on AMD Zen / Zen+ only (cpu_zen).  Everywhere else the switch stays on unless
+// Where the default is this auto mode: on AMD Zen / Zen+ / Zen 2 only (cpu_zen).  Everywhere else the switch stays on unless
 // it is set to auto by hand, for what the timing showed while measuring.  It sees only the kind of core its thread
 // runs on, and the i5's two kinds disagree.  Near a tie its pick turns from one start to the next (the i5's performance
 // core: IQ2_XS the kernel in four runs of five).  And on the idle Threadripper the IQ2_XXS kernel's best pass came out
