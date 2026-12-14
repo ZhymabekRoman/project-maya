@@ -57,6 +57,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -2582,7 +2583,7 @@ bool Glm5Model::fast_setup_finish(std::string& err) {
     F->lane_pending = false;
     cudaSetDevice(dev_);
     if (!fast_cpu_lane_setup(err)) return false;   // keep the existing CPU pool/calibration for batched prefill
-    if (n_parts_ == 1 && split_next_ == nullptr) (void) slot_bounce();   // AMD: at start-up (a split's: at its first switch)
+    if (n_parts_ == 1 && split_next_ == nullptr) (void) slot_bounce();   // pinned at start-up (a split's: at its first switch)
     if (const char* h = getenv("MAYA_GLM_EXPERT_HELPER"); h != nullptr && h[0] != '\0')
         if (!fast_helper_setup(err)) return false;
     F->svc = std::thread([this] { fast_service(); });
@@ -9993,7 +9994,9 @@ bool Glm5Model::ckpt_restore(int slot, std::string& err) {
 // per half the KDA snapshot and the DSA runs in that order.
 namespace {
 constexpr uint64_t kSlotMagic = 0x3254534C4159414Dull;   // "MAYALST2" (v2: the ik / ig ring's open pool only)
-constexpr int64_t kSlotChunk = (int64_t) 16 << 20;   // floats: slot_save / slot_load copy a run this much at a time
+constexpr int64_t kSlotChunk = (int64_t) 16 << 20;   // floats: the bounce slot_save / slot_load copy a run through (64 MiB)
+constexpr int kSlotBufs = 4;   // ... as this many buffers, so copies and file I/O overlap
+constexpr int64_t kSlotBufFloats = kSlotChunk / kSlotBufs;   // floats a chunk (16 MiB)
 
 // (start, floats) of each DSA cache run a slot of n positions holds on one half, in file order: in the state arena, or a
 // KV-streamed layer's latents in its host copy (kv_host[il])
@@ -10027,32 +10030,104 @@ std::vector<std::pair<float*, int64_t>> slot_dsa_runs(const GlmStateLayout& lay,
 }
 }  // namespace
 
-// AMD: slot_save's and slot_load's bounce (kSlotChunk floats), pinned once and kept.  They copied through a 64 MiB
-// vector made for each call instead; on ROCm (7.2.3, gfx1201) the copy leaves part of that pageable memory registered
-// with the driver (an SVM range), so freeing the vector unmaps a range amdgpu still tracks and it stops every GPU queue
-// of the process (kgd2kfd_quiesce_mm) - at every conversation switch, whatever the THP settings.  On gfx1201 such a
-// stop sometimes hangs the MES and the host (ROCm/TheRock #9299, #9861).  nullptr (CUDA builds, or the allocation
-// failed): the vector, as before.
+// slot_save's and slot_load's bounce: kSlotBufs buffers of kSlotBufFloats, pinned once and kept (on every build: they
+// are what lets the copies run beside the file I/O).  AMD: they copied through a 64 MiB vector made for each call
+// before; on ROCm (7.2.3, gfx1201) the copy leaves part of that pageable memory registered with the driver (an SVM
+// range), so freeing the vector unmaps a range amdgpu still tracks and it stops every GPU queue of the process
+// (kgd2kfd_quiesce_mm) - at every conversation switch, whatever the THP settings.  On gfx1201 such a stop sometimes
+// hangs the MES and the host (ROCm/TheRock #9299, #9861).  nullptr (the allocation failed): one pageable buffer and
+// blocking copies, as before.
 float* Glm5Model::slot_bounce() {
-#if defined(MAYA_USE_HIP)
     if (slot_bounce_ == nullptr && !slot_bounce_tried_) {
         slot_bounce_tried_ = true;
-        if (cudaHostAlloc((void**) &slot_bounce_, (size_t) kSlotChunk * sizeof(float), cudaHostAllocPortable) !=
-            cudaSuccess) {
+        const size_t bytes = (size_t) kSlotBufs * (size_t) kSlotBufFloats * sizeof(float);
+        if (cudaHostAlloc((void**) &slot_bounce_, bytes, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
             slot_bounce_ = nullptr;
-            std::fprintf(stderr, "glm slots: the pinned bounce (%lld MB) did not allocate - slots copy through pageable "
-                                 "memory, as before\n", (long long) (kSlotChunk * (int64_t) sizeof(float) >> 20));
-        } else {
-            std::fprintf(stderr, "glm slots: pinned bounce %lld MB (AMD: conversation switches free no registered "
-                                 "memory)\n", (long long) (kSlotChunk * (int64_t) sizeof(float) >> 20));
+            std::fprintf(stderr, "glm slots: the pinned bounce (%zu MB) did not allocate - slots copy through pageable "
+                                 "memory without overlap, as before\n", bytes >> 20);
+        } else if (getenv("MAYA_GLM_SLOT_TIMING")) {
+            std::fprintf(stderr, "glm slots: pinned bounce %d x %zu MB\n", kSlotBufs,
+                         ((size_t) kSlotBufFloats * sizeof(float)) >> 20);
         }
     }
     return slot_bounce_;
-#else
-    return nullptr;
-#endif
 }
+
+namespace {
+// The bounce ring of one slot_save / slot_load: buffer b is busy from the copy queued into (or out of) it until the
+// file side is done with it; its event marks the copy's end.  Each copy goes on its half's compute stream (cs), so it
+// follows that half's pending work without a host wait, and the halves' copies run on their GPUs at once.  Pageable
+// (no pinned ring): one buffer, blocking copies.  The destructor waits for whatever is still queued (an error return:
+// the next call reuses these buffers).
+struct SlotRing {
+    float* base = nullptr;
+    int nb = 1;
+    std::vector<float> page;
+    std::vector<cudaEvent_t> ev;
+    int next = 0;
+    double t_wait = 0;   // ms the host waited for copies (what the overlap did not hide)
+    explicit SlotRing(float* pinned) {
+        if (pinned != nullptr) {
+            base = pinned;
+            nb = kSlotBufs;
+        } else {
+            page.resize((size_t) kSlotBufFloats);
+            base = page.data();
+        }
+        ev.assign((size_t) nb, nullptr);
+    }
+    SlotRing(const SlotRing&) = delete;
+    SlotRing& operator=(const SlotRing&) = delete;
+    ~SlotRing() {
+        for (int b = 0; b < nb; ++b) (void) wait(b);
+    }
+    float* buf(int b) const { return base + (size_t) b * (size_t) kSlotBufFloats; }
+    int take() {
+        const int b = next;
+        next = (next + 1) % nb;
+        return b;
+    }
+    bool wait(int b) {   // buffer b's copy is done
+        cudaEvent_t& e = ev[(size_t) b];
+        if (e == nullptr) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = cudaEventSynchronize(e) == cudaSuccess;
+        cudaEventDestroy(e);
+        e = nullptr;
+        if (!ok) (void) cudaGetLastError();
+        t_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return ok;
+    }
+    bool wait_all() {
+        bool ok = true;
+        for (int b = 0; b < nb; ++b) ok = wait(b) && ok;
+        return ok;
+    }
+    // queue a copy that reads or writes buffer b on st (the current device's); blocking when pageable
+    bool copy(int b, void* dst, const void* src, size_t bytes, cudaStream_t st) {
+        if (page.size() > 0) {
+            if (cudaMemcpy(dst, src, bytes, cudaMemcpyDefault) == cudaSuccess) return true;
+            (void) cudaGetLastError();
+            return false;
+        }
+        cudaEvent_t e = nullptr;
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        // (Default: a streamed layer's latents and a host snapshot are pinned host memory)
+        if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, st) != cudaSuccess || cudaEventRecord(e, st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaStreamSynchronize(st);   // (nothing may still read or write the buffer)
+            cudaEventDestroy(e);
+            return false;
+        }
+        ev[(size_t) b] = e;
+        return true;
+    }
+};
+}  // namespace
 
 uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     std::vector<Glm5Model*> halves;
@@ -10068,6 +10143,7 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
         err = "cannot write " + path;
         return 0;
     }
+    const auto t_start = std::chrono::steady_clock::now();
     const int64_t n = snap_pos_;
     const auto put = [&](const void* p, size_t bytes) { f.write((const char*) p, (std::streamsize) bytes); };
     const uint32_t nh = (uint32_t) halves.size();
@@ -10079,9 +10155,37 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     }
     put(&nh, 4);
     put(&n, 8);
-    std::vector<float> buf;
-    float* const bounce = slot_bounce();   // AMD: pinned once (nullptr: buf, as before)
-    double t_sync = 0, t_copy = 0, t_write = 0;
+    // The file in order: per half its header (host bytes) and its runs' chunks, each copied into a bounce buffer and
+    // written once that copy is done.  Up to kSlotBufs copies are queued ahead of the write, so the next chunks (the
+    // next half's too, on its own GPU) copy while one is written.
+    SlotRing ring(slot_bounce());
+    struct Pend {
+        int b = -1;   // the buffer, or -1: host bytes
+        size_t bytes = 0;
+        std::string host;
+    };
+    std::deque<Pend> q;
+    std::vector<bool> busy((size_t) ring.nb, false);
+    double t_write = 0;
+    const auto write_front = [&]() {
+        Pend p = std::move(q.front());
+        q.pop_front();
+        if (p.b < 0) {
+            put(p.host.data(), p.host.size());
+            return true;
+        }
+        if (!ring.wait(p.b)) return false;
+        const auto tw = std::chrono::steady_clock::now();
+        put(ring.buf(p.b), p.bytes);
+        t_write += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+        busy[(size_t) p.b] = false;
+        return true;
+    };
+    const auto fail = [&]() {
+        cudaSetDevice(dev_);
+        err = "the state did not copy back";
+        return (uint64_t) 0;
+    };
     for (Glm5Model* m : halves) {
         const Glm5Geometry& g = m->g_;
         const int64_t run = m->lay_.kda_run();   // glm-dsa B4.1
@@ -10090,47 +10194,41 @@ uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
         const auto runs = slot_dsa_runs(m->lay_, g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_,
                                         m->kv_ != nullptr ? &m->kv_->host : nullptr, m->dsa_lat_, m->dsa_ik_,
                                         m->dsa_ig_, m->dsa_pool_, n, m->kv_);
+        Pend h;
+        const auto hput = [&](const void* p, size_t bytes) { h.host.append((const char*) p, bytes); };
         const int32_t hdr[4] = {m->l0_, m->l1_, n_rec, (int32_t) runs.size()};
-        put(hdr, sizeof(hdr));
-        put(&run, 8);
-        for (const auto& r : runs) put(&r.second, 8);
+        hput(hdr, sizeof(hdr));
+        hput(&run, 8);
+        for (const auto& r : runs) hput(&r.second, 8);
+        q.push_back(std::move(h));
         cudaSetDevice(m->dev_);
-        auto tq = std::chrono::steady_clock::now();
-        cudaStreamSynchronize(m->fast_->cs);
-        t_sync += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq).count();
         std::vector<std::pair<const float*, int64_t>> src;
         if (n_rec > 0) src.push_back({m->snap_, (int64_t) n_rec * run});
         const int64_t pool_rows = m->lay_.snap_pool_floats();   // glm-dsa B4.2
         if (pool_rows > 0) src.push_back({m->snap_pool_, pool_rows});
         for (const auto& r : runs) src.push_back({r.first, r.second});
         for (const auto& s : src) {
-            constexpr int64_t kChunk = kSlotChunk;   // floats
-            for (int64_t at = 0; at < s.second; at += kChunk) {
-                const int64_t c = std::min(kChunk, s.second - at);
-                if (bounce == nullptr) buf.resize((size_t) c);
-                float* const bp = bounce != nullptr ? bounce : buf.data();
-                tq = std::chrono::steady_clock::now();
-                // (Default: a streamed layer's latents are pinned host memory)
-                if (cudaMemcpy(bp, s.first + at, (size_t) c * sizeof(float), cudaMemcpyDefault) !=
-                    cudaSuccess) {
-                    cudaGetLastError();
-                    cudaSetDevice(dev_);
-                    err = "the state did not copy back";
-                    return 0;
-                }
-                const auto tw = std::chrono::steady_clock::now();
-                t_copy += std::chrono::duration<double, std::milli>(tw - tq).count();
-                put(bp, (size_t) c * sizeof(float));
-                t_write += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+            for (int64_t at = 0; at < s.second; at += kSlotBufFloats) {
+                const int64_t c = std::min(kSlotBufFloats, s.second - at);
+                const int b = ring.take();
+                while (busy[(size_t) b])   // (its last chunk is ahead in the queue: write up to it)
+                    if (!write_front()) return fail();
+                if (!ring.copy(b, ring.buf(b), s.first + at, (size_t) c * sizeof(float), m->fast_->cs)) return fail();
+                busy[(size_t) b] = true;
+                q.push_back({b, (size_t) c * sizeof(float), {}});
             }
         }
     }
+    while (!q.empty())
+        if (!write_front()) return fail();
     cudaSetDevice(dev_);
     if (magic == kGlmSlotMagicV3 && !mtp_slot_put(f, err)) return 0;   // glm-dsa B15.3: the MTP1 carrier trailer
-    if (getenv("MAYA_GLM_SLOT_TIMING"))
-        std::fprintf(stderr, "glm slots: save %lld positions - sync %.0f ms, copy %.0f ms, write %.0f ms\n",
-                     (long long) n, t_sync, t_copy, t_write);
     f.flush();
+    if (getenv("MAYA_GLM_SLOT_TIMING"))
+        std::fprintf(stderr, "glm slots: save %lld positions - %.0f ms (copy wait %.0f ms, write %.0f ms, %s)\n",
+                     (long long) n,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count(),
+                     ring.t_wait, t_write, ring.page.empty() ? "overlapped" : "pageable, serial");
     if (!f) {
         err = "writing " + path + " failed (disk full?)";
         return 0;
@@ -10146,6 +10244,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         err = "cannot read " + path;
         return false;
     }
+    const auto t_start = std::chrono::steady_clock::now();
     const auto get = [&](void* p, size_t bytes) { return (bool) f.read((char*) p, (std::streamsize) bytes); };
     uint64_t magic = 0;
     uint32_t nh = 0;
@@ -10160,8 +10259,10 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         err = "not a slot of this model";
         return false;
     }
-    std::vector<float> buf;
-    float* const bounce = slot_bounce();   // AMD: pinned once (nullptr: buf, as before)
+    // Each chunk is read into the next bounce buffer (once that buffer's last copy is done) and its copy queued on the
+    // half's stream, so the GPUs take one chunk while the next is read - across halves too.
+    SlotRing ring(slot_bounce());
+    double t_read = 0;
     for (Glm5Model* m : halves) {
         if (m->fast_ == nullptr) {
             err = "no fast path";
@@ -10189,7 +10290,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
             }
         }
         cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+        cudaStreamSynchronize(m->fast_->cs);   // (only this half's own work: the other halves' copies run on)
         if (!snap_buf_alloc(&m->snap_, (size_t) n_rec * run, m->snap_host_)) {
             cudaSetDevice(dev_);
             err = "the snapshot did not allocate";
@@ -10208,24 +10309,33 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         }
         for (const auto& r : runs) dst.push_back({r.first, r.second});
         for (const auto& d : dst) {
-            constexpr int64_t kChunk = kSlotChunk;
-            for (int64_t at = 0; at < d.second; at += kChunk) {
-                const int64_t c = std::min(kChunk, d.second - at);
-                if (bounce == nullptr) buf.resize((size_t) c);
-                float* const bp = bounce != nullptr ? bounce : buf.data();
-                if (!get(bp, (size_t) c * sizeof(float)) ||
-                    cudaMemcpy(d.first + at, bp, (size_t) c * sizeof(float), cudaMemcpyDefault) !=
-                        cudaSuccess) {
-                    cudaGetLastError();
+            for (int64_t at = 0; at < d.second; at += kSlotBufFloats) {
+                const int64_t c = std::min(kSlotBufFloats, d.second - at);
+                const int b = ring.take();
+                bool ok = ring.wait(b);
+                const auto tr = std::chrono::steady_clock::now();
+                ok = ok && get(ring.buf(b), (size_t) c * sizeof(float));
+                t_read += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+                if (!ok || !ring.copy(b, d.first + at, ring.buf(b), (size_t) c * sizeof(float), m->fast_->cs)) {
                     cudaSetDevice(dev_);
                     err = "the slot did not read back";
                     return false;
                 }
             }
         }
-        m->kv_stream_reset_maps();   // KV streaming: the slots held the other conversation's blocks
+        m->kv_stream_reset_maps();   // KV streaming: the slots held the other conversation's blocks (on cs: after the copies)
         m->snap_pos_ = n;
     }
+    if (!ring.wait_all()) {
+        cudaSetDevice(dev_);
+        err = "the slot did not read back";
+        return false;
+    }
+    if (getenv("MAYA_GLM_SLOT_TIMING"))
+        std::fprintf(stderr, "glm slots: load %lld positions - %.0f ms (read %.0f ms, copy wait %.0f ms, %s)\n",
+                     (long long) n,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count(),
+                     t_read, ring.t_wait, ring.page.empty() ? "overlapped" : "pageable, serial");
     if (v3) mtp_slot_get(f, n, true);   // glm-dsa B15.3: the carrier row of the NextN block
     cudaSetDevice(dev_);
     // the KDA states go from the snapshot into the live state, as snapshot_restore does (it also sets the position)
