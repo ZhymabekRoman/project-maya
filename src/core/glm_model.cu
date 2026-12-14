@@ -4170,6 +4170,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             std::fprintf(stderr, "glm dflash: the draft needs the fast path (MAYA_GLM_SLOW is set) - drafting off\n");
         else if (!dflash_load(dflash_path_, dev_, err))
             return false;
+        // several conversations drafting at once (MAYA_GLM_MULTI_MTP, --parallel): a drafter context each, before
+        // the expert pool takes the card
+        else if (multi_mtp_setting() > 0 && seq_count() > 1 && !dflash_->contexts(seq_count(), err))
+            return false;
     }
     if (fast_mode_ && !fast_setup(err)) return false;
     reset();

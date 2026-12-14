@@ -853,6 +853,20 @@ struct GlmDflash::Impl {
     std::mutex mu;
     std::vector<int64_t> st_pos;
     std::vector<uint32_t> st_mask;
+    // the conversation contexts (contexts(): several conversations drafting at once).  The fields above are the
+    // context in use (cur); cx[c] holds context c's while it is not in use (cx[cur] is empty then).  A context's
+    // buffers never move, only which of the two places names them - so a capture's stage_row(p, k, c) stays valid
+    // across use().  Guarded by mu with st_pos / st_mask.
+    struct Ctx {
+        __half *Kr = nullptr, *Vr = nullptr;
+        long long* kv_pos = nullptr;
+        std::vector<int64_t> kv_pos_h;
+        float* stage = nullptr;
+        std::vector<int64_t> st_pos;
+        std::vector<uint32_t> st_mask;
+    };
+    std::vector<Ctx> cx;   // empty: one context, as before contexts()
+    int cur = 0;
     // buffers
     void* buf = nullptr;
     size_t buf_bytes = 0;
@@ -884,7 +898,7 @@ struct GlmDflash::Impl {
     DraftDyn* dyn_h = nullptr;         // pinned mirror updated alongside emb_h under emb_ev
 #if !defined(MAYA_USE_HIP)
     struct DraftGraph {
-        int B = 0, head_type = 0, head_mma = 0;
+        int B = 0, head_type = 0, head_mma = 0, ctx = 0;   // (ctx: the context's ring pointers are in the graph)
         const void* head_w = nullptr;
         cudaStream_t s = nullptr;
         cudaGraphExec_t exec[3] = {nullptr, nullptr, nullptr};
@@ -942,6 +956,16 @@ GlmDflash::~GlmDflash() {
         if (dflash_gpu_stage()) cudaFree(d_->stage);
         else cudaFreeHost(d_->stage);
     }
+    for (size_t c = 0; c < d_->cx.size(); ++c) {   // (the contexts not in use; the one in use is freed above)
+        Impl::Ctx& x = d_->cx[c];
+        if (x.Kr) cudaFree(x.Kr);
+        if (x.Vr) cudaFree(x.Vr);
+        if (x.kv_pos) cudaFree(x.kv_pos);
+        if (x.stage) {
+            if (dflash_gpu_stage()) cudaFree(x.stage);
+            else cudaFreeHost(x.stage);
+        }
+    }
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
     if (d_->emb_h) cudaFreeHost(d_->emb_h);
@@ -991,9 +1015,11 @@ int GlmDflash::ctx() const { return d_->window; }
 const std::vector<int>& GlmDflash::target_layers() const { return d_->tl; }
 size_t GlmDflash::bytes() const {
     const Impl& m = *d_;
-    return m.arena_bytes + m.buf_bytes + (size_t) 2 * m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half) +
-           (size_t) m.ring * sizeof(long long) +
-           (dflash_gpu_stage() ? (size_t) m.ring * m.K * m.E * sizeof(float) : 0u);
+    const size_t nc = std::max<size_t>(1, m.cx.size());
+    return m.arena_bytes + m.buf_bytes +
+           nc * ((size_t) 2 * m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half) +
+                 (size_t) m.ring * sizeof(long long) +
+                 (dflash_gpu_stage() ? (size_t) m.ring * m.K * m.E * sizeof(float) : 0u));
 }
 
 std::string GlmDflash::describe() const {
@@ -1293,20 +1319,120 @@ int GlmDflash::ring_size() const { return d_->ring; }
 bool GlmDflash::stage_on_device() const { return dflash_gpu_stage(); }
 size_t GlmDflash::stage_pitch() const { return (size_t) d_->K * d_->E * sizeof(float); }
 
-float* GlmDflash::stage_row(int64_t p, int k) const {
-    const Impl& m = *d_;
-    return m.stage + ((size_t) (p % m.ring) * m.K + (size_t) k) * m.E;
+float* GlmDflash::stage_row(int64_t p, int k, int c) const {
+    Impl& m = *d_;
+    float* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        st = (c < 0 || c == m.cur || c >= (int) m.cx.size()) ? m.stage : m.cx[(size_t) c].stage;
+    }
+    return st + ((size_t) (p % m.ring) * m.K + (size_t) k) * m.E;
 }
 
-void GlmDflash::staged(int64_t p, int k) {
+void GlmDflash::staged(int64_t p, int k, int c) {
     Impl& m = *d_;
     std::lock_guard<std::mutex> lk(m.mu);
+    const bool act = c < 0 || c == m.cur || c >= (int) m.cx.size();
+    std::vector<int64_t>& sp = act ? m.st_pos : m.cx[(size_t) c].st_pos;
+    std::vector<uint32_t>& sm = act ? m.st_mask : m.cx[(size_t) c].st_mask;
     const size_t s = (size_t) (p % m.ring);
-    if (m.st_pos[s] != p) {
-        m.st_pos[s] = p;
-        m.st_mask[s] = 0u;
+    if (sp[s] != p) {
+        sp[s] = p;
+        sm[s] = 0u;
     }
-    m.st_mask[s] |= 1u << k;
+    sm[s] |= 1u << k;
+}
+
+bool GlmDflash::contexts(int n, std::string& err) {
+    Impl& m = *d_;
+    if (n <= std::max<int>(1, (int) m.cx.size())) return true;
+    if (m.cur != 0 && !m.cx.empty()) {
+        err = "glm dflash: contexts() after a switch";
+        return false;
+    }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(m.dev);
+    const size_t kvd = (size_t) m.n_kv * kHeadDim;
+    const size_t ring_b = (size_t) m.n_layer * m.ring * kvd * sizeof(__half);
+    const size_t st_b = (size_t) m.ring * m.K * m.E * sizeof(float);
+    const size_t first = std::max<size_t>(1, m.cx.size());
+    std::vector<Impl::Ctx> add((size_t) n - first);
+    bool ok = true;
+    for (auto& x : add) {
+        ok = ok && cudaMalloc((void**) &x.Kr, ring_b) == cudaSuccess && cudaMalloc((void**) &x.Vr, ring_b) == cudaSuccess &&
+             cudaMalloc((void**) &x.kv_pos, (size_t) m.ring * sizeof(long long)) == cudaSuccess &&
+             cudaMemset(x.kv_pos, 0xff, (size_t) m.ring * sizeof(long long)) == cudaSuccess &&
+             (dflash_gpu_stage() ? cudaMalloc((void**) &x.stage, st_b)
+                                 : cudaHostAlloc((void**) &x.stage, st_b, cudaHostAllocPortable)) == cudaSuccess;
+        x.kv_pos_h.assign((size_t) m.ring, -1);
+        x.st_pos.assign((size_t) m.ring, -1);
+        x.st_mask.assign((size_t) m.ring, 0u);
+        if (!ok) break;
+    }
+    if (!ok) {
+        cudaGetLastError();
+        for (auto& x : add) {
+            if (x.Kr) cudaFree(x.Kr);
+            if (x.Vr) cudaFree(x.Vr);
+            if (x.kv_pos) cudaFree(x.kv_pos);
+            if (x.stage) {
+                if (dflash_gpu_stage()) cudaFree(x.stage);
+                else cudaFreeHost(x.stage);
+            }
+        }
+        cudaSetDevice(prev);
+        err = "glm dflash: the drafter's ring for " + std::to_string(n) + " conversations did not allocate (" +
+              std::to_string((2 * ring_b + st_b) >> 20) + " MB each) - fewer conversations at once (--parallel)";
+        return false;
+    }
+    cudaSetDevice(prev);
+    std::lock_guard<std::mutex> lk(m.mu);
+    if (m.cx.empty()) m.cx.resize(1);   // (context 0: in use, its buffers in the fields)
+    for (auto& x : add) m.cx.push_back(std::move(x));
+    std::fprintf(stderr, "glm dflash: %d conversation contexts (%.0f MB of VRAM%s each)\n", n,
+                 (double) (2 * ring_b + (dflash_gpu_stage() ? st_b : 0)) / 1048576.0,
+                 dflash_gpu_stage() ? "" : (", " + std::to_string(st_b >> 20) + " MB pinned").c_str());
+    return true;
+}
+
+int GlmDflash::n_contexts() const { return std::max<int>(1, (int) d_->cx.size()); }
+int GlmDflash::in_use() const { return d_->cur; }
+
+void GlmDflash::use(int c) {
+    Impl& m = *d_;
+    if (c < 0 || c >= (int) m.cx.size() || c == m.cur) return;
+    std::lock_guard<std::mutex> lk(m.mu);
+    Impl::Ctx& o = m.cx[(size_t) m.cur];
+    o.Kr = m.Kr;
+    o.Vr = m.Vr;
+    o.kv_pos = m.kv_pos;
+    o.stage = m.stage;
+    o.kv_pos_h.swap(m.kv_pos_h);
+    o.st_pos.swap(m.st_pos);
+    o.st_mask.swap(m.st_mask);
+    Impl::Ctx& n = m.cx[(size_t) c];
+    m.Kr = n.Kr;
+    m.Vr = n.Vr;
+    m.kv_pos = n.kv_pos;
+    m.stage = n.stage;
+    m.kv_pos_h.swap(n.kv_pos_h);
+    m.st_pos.swap(n.st_pos);
+    m.st_mask.swap(n.st_mask);
+    n = Impl::Ctx();
+    m.cur = c;
+}
+
+void GlmDflash::reset_ctx(int c, int64_t from) {
+    Impl& m = *d_;
+    if (c < 0 || c == m.cur || c >= (int) m.cx.size()) {
+        reset(from);
+        return;
+    }
+    const int was = m.cur;
+    use(c);
+    reset(from);
+    use(was);
 }
 
 void GlmDflash::reset(int64_t from) {
@@ -1643,13 +1769,15 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         const int hm = jh.approx ? 1 : 0;
         Impl::DraftGraph* dg = nullptr;
         for (auto& g : m.graphs) {
-            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.s == s) {
+            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.s == s &&
+                g.ctx == m.cur) {
                 dg = &g;
                 break;
             }
         }
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (dg == nullptr && m.graphs.size() < 16 && cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+        if (dg == nullptr && m.graphs.size() < 16 * std::max<size_t>(1, m.cx.size()) &&
+            cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
             cs == cudaStreamCaptureStatusNone) {
             Impl::DraftGraph cand{};
             cand.B = B;
@@ -1657,6 +1785,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
             cand.head_mma = hm;
             cand.head_w = jh.w;
             cand.s = s;
+            cand.ctx = m.cur;
             const auto capture_seg = [&](auto&& fn, cudaGraphExec_t& out_exec) -> bool {
                 if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                     cudaGetLastError();
@@ -2127,6 +2256,18 @@ bool Glm5Model::dflash_bind(std::string& err) {
 // rows [0, n) of R (hc x n_embd floats each, positions p0..): the input of layer il.  The rows the drafter reads -
 // at or past cap_floor_ - leave as their stream mean through `scratch` (at least min(n, rows) rows) to the staging
 void Glm5Model::dflash_capture(int il, const float* R, int n, int64_t p0, float* scratch, int rows, cudaStream_t s) {
+    dflash_capture_seq(il, R, n, p0, cur_seq_, scratch, rows, s);
+}
+
+int Glm5Model::dflash_ctx(int seq) const {
+    // a conversation's own drafter context where there is one (MAYA_GLM_MULTI_MTP with DFlash: contexts()), else the
+    // one context every conversation shares - reset whenever another conversation is bound, as before
+    return cap_d_ != nullptr && seq >= 0 && seq < cap_d_->n_contexts() ? seq : 0;
+}
+
+// dflash_capture's rows for conversation `seq` (the batched rows: each row's own conversation, not the bound one)
+void Glm5Model::dflash_capture_seq(int il, const float* R, int n, int64_t p0, int seq, float* scratch, int rows,
+                                   cudaStream_t s) {
     if (cap_d_ == nullptr || il >= (int) cap_k_.size() || cap_k_[(size_t) il] < 0 || scratch == nullptr || rows <= 0)
         return;
     const int k = cap_k_[(size_t) il];
@@ -2141,10 +2282,11 @@ void Glm5Model::dflash_capture(int il, const float* R, int n, int64_t p0, float*
         for (int i = 0; i < m;) {
             const int64_t p = p0 + a + i;
             const int len = (int) std::min<int64_t>(m - i, (int64_t) ring - p % ring);
-            cudaMemcpy2DAsync(cap_d_->stage_row(p, k), (size_t) cap_d_->stage_pitch(), scratch + (size_t) i * E,
+            const int c = dflash_ctx(seq);
+            cudaMemcpy2DAsync(cap_d_->stage_row(p, k, c), (size_t) cap_d_->stage_pitch(), scratch + (size_t) i * E,
                               (size_t) E * sizeof(float), (size_t) E * sizeof(float), (size_t) len,
                               dflash_gpu_stage() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost, s);
-            for (int j = 0; j < len; ++j) cap_d_->staged(p + j, k);
+            for (int j = 0; j < len; ++j) cap_d_->staged(p + j, k, c);
             i += len;
         }
     }
@@ -2153,7 +2295,7 @@ void Glm5Model::dflash_capture(int il, const float* R, int n, int64_t p0, float*
 bool Glm5Model::dflash_ready() const { return fast_ != nullptr && cap_d_ != nullptr; }
 
 void Glm5Model::dflash_reset() {
-    if (cap_d_) cap_d_->reset();
+    if (cap_d_) cap_d_->reset_ctx(dflash_ctx(cur_seq_));
 }
 
 // The DFlash decode: each round the drafter's block for the last accepted token (up to n_max drafts, or fewer when the
@@ -2171,6 +2313,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
     Glm5Model* tail = this;
     while (tail->split_next_) tail = tail->split_next_.get();
     GlmDflash& D = *cap_d_;
+    D.use(dflash_ctx(cur_seq_));   // (one context: always 0)
     // the drafter's own stream on the head's device: a draft runs beside the pipelined window's first token
     cudaStream_t ts = D.stream() != nullptr ? D.stream() : tail->fast_->cs;
     const int n_max_req = n_max;

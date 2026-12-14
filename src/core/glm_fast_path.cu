@@ -1276,6 +1276,8 @@ bool Glm5Model::fast_setup(std::string& err) {
     // several conversations drafting with the NextN block (MAYA_GLM_MULTI_MTP, glm_mtp_rows.cu): the commit's replay
     // scratch on every part; on the part with the block, its cache rows' buffers and the draft head's rows - the
     // drafts are fed from the host (no token_embd on the device) - before the pool too
+    // (with a DFlash drafter the windows' drafts are DFlash2's - mtpw_dflash: the replay scratch only)
+    if (multi_mtp_setting() > 0 && dflash_on_ && !mtpw_setup(err)) return false;
     if (multi_mtp_setting() > 0 && !dflash_on_) {
         if (!mtpw_setup(err)) return false;
         if (mtp_il_ >= 0 && !mtp_dec_) {
@@ -10171,7 +10173,7 @@ bool Glm5Model::snapshot_restore() {
         m->mtp_hx_pos_ = -1;   // (head_x is the continuation's, not the snapshot's)
     }
     // the drafter's positions from here on belong to the previous continuation
-    if (cap_d_ != nullptr) cap_d_->reset(pos_);
+    if (cap_d_ != nullptr) cap_d_->reset_ctx(dflash_ctx(cur_seq_), pos_);
     cudaSetDevice(dev_);
     return true;
 }
@@ -10363,7 +10365,7 @@ bool Glm5Model::ckpt_restore(int slot, std::string& err) {
         m->mtp_hx_pos_ = -1;   // (head_x is not the checkpoint's)
     }
     // the drafter's positions from here on belong to the previous continuation (as snapshot_restore)
-    if (cap_d_ != nullptr) cap_d_->reset(pos_);
+    if (cap_d_ != nullptr) cap_d_->reset_ctx(dflash_ctx(cur_seq_), pos_);
     cudaSetDevice(dev_);
     return true;
 }
