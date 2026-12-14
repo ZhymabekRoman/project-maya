@@ -2645,12 +2645,13 @@ static int glm_pack_generate(const Options& o) {
     const bool mtp_rows = multi && model.mtpw_ok();
     if (multi && maya::core::Glm5Model::multi_mtp_setting() > 0 && !mtp_rows)
         std::fprintf(stderr, "glm multi mtp: MAYA_GLM_MULTI_MTP is set but not used here - it needs MAYA_GLM_SPLIT_ROWS "
-                             "on a split (or one GPU), the NextN block loaded (no MAYA_GLM_NO_MTP) and no --dflash\n");
+                             "on a split (or one GPU), and the NextN block loaded (no MAYA_GLM_NO_MTP) or a --dflash "
+                             "drafter with a context for every conversation\n");
     if (mtp_rows)
         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
-                             "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
-                     maya::core::Glm5Model::rows_max());
-    if (multi && model.dflash_ready())
+                             "(%d rows a group), drafted by %s\n", maya::core::Glm5Model::multi_mtp_setting(),
+                     maya::core::Glm5Model::rows_max(), model.mtpw_dflash() ? "DFlash2" : "the NextN block");
+    if (multi && model.dflash_ready() && !mtp_rows)
         std::fprintf(stderr, "glm dflash: not used with MAYA_GLM_SEQS=%d - the several-conversation scheduler decodes "
                              "without it (and without the MTP block, which --dflash leaves unloaded)\n",
                      model.seq_count());
@@ -3025,12 +3026,25 @@ static int glm_pack_generate(const Options& o) {
         if (!model.mtpw_commit(w.seqs.data(), w.counts.data(), keep.data(), n, err)) return false;
         const double t_commit = trace ? std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - t_round0).count() : 0.0;
-        if (!model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
+        // the drafts: the NextN block's (queued, the next group's last part behind them, then taken), or with a
+        // DFlash drafter (mtpw_dflash) DFlash2's - the next group's last part queued first, the drafter's stream
+        // beside it on the head's GPU
+        const bool dflash_drafts = model.mtpw_dflash();
+        if (!dflash_drafts &&
+            !model.mtpw_draft_queue(w.seqs.data(), keep.data(), n, written.data(), last.data(), nd.data(), err))
             return false;
         if (!wflight.empty() && !win_back(wflight.front())) return false;
         {
             std::vector<int32_t> out((size_t) n * (size_t) std::max(1, D), -1);
-            if (!model.mtpw_draft_take(out.data(), err)) return false;
+            if (dflash_drafts) {
+                for (int i = 0; i < n; ++i)
+                    if (ended[(size_t) i]) nd[(size_t) i] = 0;
+                if (!model.mtpw_dflash_drafts(w.seqs.data(), n, last.data(), nd.data(), out.data(), std::max(1, D),
+                                              err))
+                    return false;
+            } else if (!model.mtpw_draft_take(out.data(), err)) {
+                return false;
+            }
             for (int i = 0; i < n; ++i) {
                 Gen& g = *w.g[(size_t) i];
                 if (ended[(size_t) i]) continue;
@@ -4011,10 +4025,14 @@ static int glm_pack_generate(const Options& o) {
                                                       (model.seq_pos(s) - b.counts[(size_t) i] + k)}));
                     }
                     std::vector<int32_t> dr((size_t) m * (size_t) std::max(1, D), -1);
+                    const bool dfl = model.mtpw_dflash();   // (DFlash2's drafts: the next group's back first)
                     if (!model.mtpw_commit(b.seqs.data(), b.counts.data(), keep.data(), m, err) ||
-                        !model.mtpw_draft_queue(b.seqs.data(), keep.data(), m, written.data(), last.data(), nd.data(),
-                                                err) ||
-                        (gi + 1 < gs.size() && !back(gs[gi + 1])) || !model.mtpw_draft_take(dr.data(), err)) {
+                        (!dfl && !model.mtpw_draft_queue(b.seqs.data(), keep.data(), m, written.data(), last.data(),
+                                                         nd.data(), err)) ||
+                        (gi + 1 < gs.size() && !back(gs[gi + 1])) ||
+                        (dfl ? !model.mtpw_dflash_drafts(b.seqs.data(), m, last.data(), nd.data(), dr.data(),
+                                                         std::max(1, D), err)
+                             : !model.mtpw_draft_take(dr.data(), err))) {
                         std::fprintf(stderr, "multi bench: %s\n", err.c_str());
                         return 1;
                     }

@@ -272,7 +272,63 @@ bool Glm5Model::mtpw_ok() const {
         if (m->fast_ == nullptr || m->mtpw_ == nullptr || m->rows_ == nullptr) return false;
         last = m;
     }
+    if (mtpw_dflash()) return true;   // (the drafts from DFlash2: no NextN block - --dflash leaves it unloaded)
     return last->mtp_il_ >= 0 && last->fast_->mtpc.cap > 0 && last->fast_->mtp_tok != nullptr;
+}
+
+// MAYA_GLM_MULTI_MTP with a DFlash drafter (--dflash): every conversation has a drafter context of its own
+bool Glm5Model::mtpw_dflash() const {
+    if (cap_d_ == nullptr || seq_.empty() || cap_d_->n_contexts() < seq_count()) return false;
+    const Glm5Model* last = this;
+    while (last->split_next_) last = last->split_next_.get();
+    return last->dflash_.get() == cap_d_;
+}
+
+// The next windows' drafts from DFlash2, conversation after conversation, on the drafter's stream (the head's GPU):
+// its context takes the positions the commit kept (their rows' features were staged by rows_layers' captures, whose
+// copies the picks' wait ordered before here), then the block for the token just written at the conversation's
+// position.  The selector's rules are the batched split window's (decode_dflash): a draft a round whatever its
+// confidence (MAYA_GLM_DFLASH_MIN), more while the confidences' product stays at MAYA_GLM_DFLASH_CUM (0.9).
+bool Glm5Model::mtpw_dflash_drafts(const int* seqs, int n, const int32_t* last, const int* nd, int32_t* out,
+                                   int stride, std::string& err) {
+    if (!mtpw_dflash()) {
+        err = "glm multi dflash: no drafter context for every conversation";
+        return false;
+    }
+    Glm5Model* tail = this;
+    while (tail->split_next_) tail = tail->split_next_.get();
+    GlmDflash& D = *cap_d_;
+    static const int n_min = getenv("MAYA_GLM_DFLASH_MIN") ? std::max(0, std::atoi(getenv("MAYA_GLM_DFLASH_MIN"))) : 1;
+    static const float p_cum =
+        getenv("MAYA_GLM_DFLASH_CUM") ? (float) std::atof(getenv("MAYA_GLM_DFLASH_CUM")) : 0.9f;
+    static const float p_min = getenv("MAYA_GLM_MULTI_DFLASH_PMIN")
+                                   ? (float) std::atof(getenv("MAYA_GLM_MULTI_DFLASH_PMIN")) : 0.0f;
+    const WSlot& head = tail->ws_map_.at("output.weight");
+    cudaSetDevice(tail->dev_);
+    cudaStream_t ts = D.stream() != nullptr ? D.stream() : tail->fast_->cs;
+    const int was = D.in_use();
+    std::vector<int32_t> d;
+    bool ok = true;
+    for (int i = 0; i < n && ok; ++i) {
+        int32_t* o = out + (size_t) i * (size_t) stride;
+        for (int j = 0; j < stride; ++j) o[j] = -1;
+        const int sq = seqs[i];
+        const int want = std::min({nd[i], stride, D.block() - 1});
+        if (want <= 0) continue;
+        const int64_t N = seq_pos(sq);
+        D.use(dflash_ctx(sq));
+        // (inject skips the positions already in the ring, and those not staged in full)
+        ok = D.inject(std::max<int64_t>(0, N - D.ring_size()), N, ts, err) &&
+             D.draft_start(last[i], N, want, p_min, head, pack_emb_src_, pack_emb_type_, ts, err) &&
+             D.draft_finish(d, err, nullptr, n_min, p_cum);
+        if (!ok) break;
+        for (size_t j = 0; j < d.size() && (int) j < want; ++j) o[j] = d[j];
+        d.clear();
+    }
+    D.use(was);
+    cudaSetDevice(dev_);
+    if (!ok && err.empty()) err = "glm multi dflash: a draft failed";
+    return ok;
 }
 
 // a group's window rows on this part: conversation i's rows counts[i] in a row, at its positions p .. p + counts[i] - 1,

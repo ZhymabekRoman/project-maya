@@ -58,11 +58,24 @@ public:
 
     /// The pinned staging the trunk's passes copy their captured rows into: n_embd floats for target layer k of
     /// position p.  staged(p, k) records that the copy was queued (any thread).
-    float* stage_row(int64_t p, int k) const;
+    /// `c`: the conversation context the row belongs to (contexts(); -1: the one in use()).
+    float* stage_row(int64_t p, int k, int c = -1) const;
     size_t stage_pitch() const;                    // bytes from a position's row of layer k to the next position's
     int ring_size() const;                         // the staging's and the ring's positions (p goes to p % ring)
     bool stage_on_device() const;
-    void staged(int64_t p, int k);
+    void staged(int64_t p, int k, int c = -1);
+    /// Several conversations drafting at once (MAYA_GLM_MULTI_MTP with a DFlash drafter): each has a context of its
+    /// own - its K/V ring, the ring's positions and its staging - so one conversation's positions never evict
+    /// another's.  The weights and the draft's buffers are shared: inject() and draft() run on the context in use(),
+    /// one conversation after another.  contexts(n) makes n in all (context 0 is the one load() made; before the
+    /// target's expert pool is sized).  use(c) only switches which one inject / draft / reset read - no draft may be
+    /// pending (draft_start without its draft_finish).
+    bool contexts(int n, std::string& err);
+    int n_contexts() const;
+    void use(int c);
+    int in_use() const;
+    /// reset(from) on context c (-1: the one in use)
+    void reset_ctx(int c, int64_t from = 0);
     /// Positions [lo, hi) - staged, their passes done - into the K/V ring (on `s`, the drafter's device's stream).
     /// Positions already there or not staged are skipped.  Returns false on a CUDA error.
     bool inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err);

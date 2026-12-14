@@ -1221,6 +1221,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   add_executable(maya src/program/generate.cpp)
   target_include_directories(maya PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(maya PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
+  # MAYA_GLM_EXPERT_HELPER=link with an NVIDIA helper GPU (a CUDA build): the helper program on a card that runs
+  # under a driver stack of its own (a Tesla V100 beside RTX 3090s), its experts in its own VRAM.  The HIP build
+  # makes its own maya-glm-helper below (an AMD helper).
+  if(MAYA_ENABLE_CUDA AND UNIX AND NOT APPLE)
+    add_executable(maya-glm-helper src/program/glm_helper_server.cpp)
+    target_include_directories(maya-glm-helper PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_link_libraries(maya-glm-helper PRIVATE maya_engine maya_prefill ${_maya_gpu_runtime_target})
+  endif()
 
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
   # libraries (src/ds4)

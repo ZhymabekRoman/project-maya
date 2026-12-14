@@ -1166,6 +1166,16 @@ public:
     bool dflash_load(const std::string& path, int dev, std::string& err);
     bool dflash_bind(std::string& err);                    // after the parts loaded: the captures wired
     void dflash_capture(int il, const float* R, int n, int64_t p0, float* scratch, int rows, cudaStream_t s);
+    void dflash_capture_seq(int il, const float* R, int n, int64_t p0, int seq, float* scratch, int rows,
+                            cudaStream_t s);
+    int dflash_ctx(int seq) const;                         // the drafter context conversation seq drafts in
+    /// MAYA_GLM_MULTI_MTP with a DFlash drafter: the batched verify windows' drafts come from DFlash2 (each
+    /// conversation in its own drafter context) instead of the NextN block
+    bool mtpw_dflash() const;
+    /// ... the next windows' drafts after mtpw_commit: conversation i's drafter context takes its kept positions,
+    /// then up to nd[i] drafts after last[i] (its last written token) into out[i * stride ..], -1 after the last
+    bool mtpw_dflash_drafts(const int* seqs, int n, const int32_t* last, const int* nd, int32_t* out, int stride,
+                            std::string& err);
     /// a layer of this part is one the drafter reads (its token pass then copies rows out: no replayed graph)
     bool dflash_captures_here() const {
         if (cap_d_ == nullptr) return false;

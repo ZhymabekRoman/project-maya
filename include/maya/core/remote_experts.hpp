@@ -44,6 +44,9 @@ public:
     const std::vector<uint8_t>& owners() const { return owned_; }
     bool owns(int key) const { return !owned_.empty() && owned_[(size_t) key] != 0; }
     bool integrated() const { return integrated_; }
+    /// a linked DISCRETE helper (its own program): the free VRAM its GPU reported when it opened (-1: not told - an
+    /// integrated helper, or a helper program built before this answer)
+    int64_t link_free() const { return link_free_; }
     bool zero_copy() const { return zero_copy_; }   // the selected call path (an integrated helper's default)
     bool profiling() const { return prof_; }         // MAYA_GLM_PROF read at open
     size_t available() const { return capacity_ - used_; }
@@ -206,6 +209,7 @@ private:
     Pending pend_;
     // the linked helper (a second program): its control block, its process, the last request's sequence
     bool link_ = false;
+    int64_t link_free_ = -1;
     hlink::Ctl* ctl_ = nullptr;
     int ctl_fd_ = -1, child_ = -1;
     uint32_t seq_ = 0;
