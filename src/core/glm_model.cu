@@ -2234,24 +2234,27 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
     // its own share of the helper over its own layers (fast_helper_setup): two cards and a Ryzen AI Max APU
     int helper = -1;
     if (const char* h = getenv("MAYA_GLM_EXPERT_HELPER"); h != nullptr && h[0] != '\0') {
-        // =link: the helper is a program of its own (glm_helper_link.hpp), beside one trunk GPU
+        // =link: the helper is a program of its own (glm_helper_link.hpp), beside one trunk GPU, or beside a layer
+        // split - each part then starts its own helper program on the helper's card (fast_helper_setup), over its
+        // own layers, as the in-process helper beside a split.  The helper's card is not a CUDA device of this
+        // process (it may run under a driver of its own: MAYA_GLM_HELPER_EXE / MAYA_GLM_HELPER_DEVICE name it)
         if (maya::core::hlink::wanted()) {
             if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
-            err = "GLM expert helper link: one trunk GPU only (MAYA_GLM_SPLIT=0)";
-            return false;
-        }
-        if (std::strspn(h, "0123456789") != std::strlen(h)) {
-            err = "GLM expert helper: give a helper device index";
-            return false;
-        }
-        helper = std::atoi(h);
-        double free_gib = 0;
+            std::fprintf(stderr, "glm helper link: beside a layer split - a helper program for each part\n");
+        } else {
+            if (std::strspn(h, "0123456789") != std::strlen(h)) {
+                err = "GLM expert helper: give a helper device index";
+                return false;
+            }
+            helper = std::atoi(h);
+            double free_gib = 0;
 #if defined(MAYA_USE_HIP)
-        if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;
+            if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;
 #else
-        if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
+            if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
 #endif
-        if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
+            if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
+        }
     }
     const auto ints = [](const std::string& s, std::vector<int>& out) {
         out.clear();

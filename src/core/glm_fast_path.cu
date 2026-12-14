@@ -2650,6 +2650,15 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
                              ? "legacy-f32 (v1.1.8's kernels, the weights decoded in FP32: the same bits)"
                              : "the kernels MAYA_GLM_EXL3_DECODE names");
     }
+    // a layer split with a linked helper (MAYA_GLM_EXPERT_HELPER=link beside MAYA_GLM_SPLIT): each part starts a
+    // helper program of its own on the same card.  A discrete card's VRAM is shared out by the parts' MoE layers -
+    // the parts open and reserve one after another, each taking its layers' share of what the card has free then
+    // (a part's own program's context already counted), so the first part's never takes the whole card
+    static std::mutex link_mu;
+    static int link_left = -1;   // the MoE layers of the parts not yet sized
+    std::unique_lock<std::mutex> link_lk(link_mu, std::defer_lock);
+    const bool link_split = device == maya::core::GlmExpertHelper::kLinkDevice && n_parts_ > 1;
+    if (link_split) link_lk.lock();
     if (!F->helper.open(device, g_.n_embd, g_.n_ff_exp, regions, err, exl3_helper, dev_)) return false;
     // (an EXL3 layer's experts on the helper: mul1's, not the MTP layer's - the layers whose answer the device adds,
     // cpu_fmt.n_ff > 0 as the CPU lane sets it; the others stay with the trunk's PCIe fetch)
@@ -2683,7 +2692,20 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         for (const auto& R : F->rc) tier_bytes += (size_t) R.n * R.stride;
         requested = std::max(requested, tier_bytes);
     }
+    if (link_split && !F->helper.integrated() && F->helper.link_free() > 0) {
+        int mine = 0;
+        for (int il = l0_; il < l1_; ++il) mine += F->L[(size_t) il].moe ? 1 : 0;
+        if (link_left < 0) link_left = std::max(1, g_.n_layers - g_.dense_lead);
+        const int left = std::max(mine, link_left);
+        const size_t share = (size_t) ((double) F->helper.link_free() * (double) mine / (double) std::max(1, left));
+        if (requested > share) requested = share;
+        link_left = std::max(0, link_left - mine);
+        std::fprintf(stderr, "glm helper link: CUDA%d's layers %d-%d (%d MoE of %d left) take %.2f GB of the helper "
+                             "card's %.2f GB free\n", dev_, l0_, l1_ - 1, mine, left, requested / 1073741824.0,
+                     F->helper.link_free() / 1073741824.0);
+    }
     if (!F->helper.reserve(F->n_keys, requested, err)) return false;
+    if (link_lk.owns_lock()) link_lk.unlock();
     std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return F->usage[(size_t) a] > F->usage[(size_t) b]; });
     int resident = 0;
     for (int key : ranked) {

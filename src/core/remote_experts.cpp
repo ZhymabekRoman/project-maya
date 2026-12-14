@@ -1573,11 +1573,13 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     ctl_->op = hlink::kOpen;
     ctl_->a = n_embd;
     ctl_->b = n_ff;
+    ctl_->c = -1;   // (the answer: a discrete helper's free VRAM; a helper program that does not say leaves -1)
     ctl_->x3_on = exl3 ? 1 : 0;
     if (!link_post(err) || !link_wait(err)) {
         close();
         return false;
     }
+    link_free_ = ctl_->d == 0 ? ctl_->c : -1;
     // A DISCRETE helper GPU (a Radeon card beside the lead, not an APU's graphics): it cannot read the shared RAM tier
     // in place, it keeps its experts in its own VRAM (kReserve answers how much) and the lead keeps its RAM copies as
     // its own - the in-process second card's ownership rules.  The prompt exchange needs the in-place reads: off.
@@ -1684,6 +1686,7 @@ void GlmExpertHelper::close_link() {
     ctl_fd_ = -1;
     child_ = -1;
     link_ = false;
+    link_free_ = -1;
     integrated_ = false;
 }
 
