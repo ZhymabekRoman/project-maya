@@ -289,6 +289,18 @@ public:
         idle_cv_.notify_all();
     }
     int active() const { return active_.load(std::memory_order_acquire); }
+    // ---- lending (MAYA_GLM_CPU_LEND=1, a split's per-part pools): a run() on this pool also posts its batch to the
+    // peer pool when that pool is idle (its own run() not in progress), and the peer's awake workers take this batch's
+    // jobs until the batch runs out or the peer's own caller posts a batch of its own - then they go back to it after
+    // the job in hand.  Sleeping peer workers are not woken (a futex on the critical path; spinning ones join in ~us).
+    // Two pools may lend to each other: each only try_locks the other's run lock, so neither ever waits for it.
+    void set_peer(Workers* p) { peer_.store(p != this ? p : nullptr, std::memory_order_release); }
+    // threads a batch posted now could add from the peer (0: no peer, or it is busy) - for the caller's job count
+    int lendable() const {
+        const Workers* p = peer_.load(std::memory_order_acquire);
+        if (p == nullptr || p->concurrent_ || p->running_.load(std::memory_order_acquire)) return 0;
+        return std::max(0, p->active() - 1 - p->sleeping_.load(std::memory_order_relaxed));
+    }
     // the priority of this thread's batches on a concurrent pool (higher first; default 0)
     static void set_thread_prio(int p) { tl_prio() = p; }
 
@@ -304,18 +316,31 @@ private:
         int total = 0;
         alignas(64) std::atomic<int> next{0};
         alignas(64) std::atomic<int> done{0};
+        std::atomic<int> lent{0};   // a borrower still reads this slot (its help batch): no reuse until it closes it
     };
-    struct alignas(64) WorkerSlot {
-        std::atomic<uint64_t> state{0};
+    // a borrowed batch, as the lender's workers see it: the borrower's slot, its jobs, and the lender's help generation
+    struct Lend {
+        BatchSlot* B;
+        InvokeFn inv;
+        const void* ctx;
+        int n;
+        const std::atomic<uint64_t>* lender_gen;
+        uint64_t hg;
     };
-
-    static int& tl_prio() {
-        static thread_local int p = 0;
-        return p;
+    // one help job on the lender: the borrower's jobs while the lender has no batch of its own
+    static void help_job(const void* p, int) {
+        const Lend& L = *static_cast<const Lend*>(p);
+        int ran = 0;
+        while (L.lender_gen->load(std::memory_order_acquire) == L.hg) {
+            const int idx = L.B->next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= L.n) break;
+            L.inv(L.ctx, idx);
+            ++ran;
+        }
+        if (ran > 0) L.B->done.fetch_add(ran, std::memory_order_release);
     }
-    void run_seq(int n, InvokeFn inv, const void* ctx) {
-        std::lock_guard<std::mutex> one(run_mu_);   // one sequential batch at a time
-        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+    // the next ring slot for batch g, once no worker (and no borrower) is still in its last use; under run_mu_
+    BatchSlot& slot_for(uint64_t g) {
         const size_t slot = (size_t) (g & kRingMask);
         BatchSlot& B = ring_[slot];
         if (g > kRing) {
@@ -346,6 +371,55 @@ private:
                 }
             }
         }
+        while (B.lent.load(std::memory_order_acquire) != 0) cpu_relax();
+        return B;
+    }
+    // post a help batch for L (L.hg set here) of one job a worker, if this pool is idle; the slot in *hb (lent until
+    // the borrower's close_help).  No wake-up: only spinning workers take it
+    bool post_help(Lend& L, BatchSlot** hb) {
+        if (concurrent_ || !run_mu_.try_lock()) return false;
+        const int nj = active() - 1;
+        if (nj <= 0 || sleeping_.load(std::memory_order_seq_cst) >= nj) {
+            run_mu_.unlock();
+            return false;
+        }
+        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+        BatchSlot& H = slot_for(g);
+        L.lender_gen = &gen_;
+        L.hg = g;
+        H.lent.store(1, std::memory_order_relaxed);
+        H.invoke = &help_job;
+        H.ctx = &L;
+        H.total = nj;
+        H.next.store(0, std::memory_order_relaxed);
+        H.done.store(0, std::memory_order_relaxed);
+        H.gen.store(g, std::memory_order_release);
+        gen_.store(g, std::memory_order_seq_cst);
+        run_mu_.unlock();
+        *hb = &H;
+        return true;
+    }
+    // no worker starts the help batch any more, and those that did are done with it (and with L)
+    static void close_help(BatchSlot& H) {
+        const int nj = H.total;
+        int unclaimed = 0;
+        while (H.next.fetch_add(1, std::memory_order_acq_rel) < nj) ++unclaimed;
+        while (H.done.load(std::memory_order_acquire) < nj - unclaimed) cpu_relax();
+        H.lent.store(0, std::memory_order_release);
+    }
+    struct alignas(64) WorkerSlot {
+        std::atomic<uint64_t> state{0};
+    };
+
+    static int& tl_prio() {
+        static thread_local int p = 0;
+        return p;
+    }
+    void run_seq(int n, InvokeFn inv, const void* ctx) {
+        std::lock_guard<std::mutex> one(run_mu_);   // one sequential batch at a time
+        running_.store(true, std::memory_order_release);
+        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+        BatchSlot& B = slot_for(g);
         B.invoke = inv;
         B.ctx = ctx;
         B.total = n;
@@ -357,6 +431,11 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
+        // more jobs than this pool's threads: the idle peer's spinning workers take some too
+        Lend L{&B, inv, ctx, n, nullptr, 0};
+        BatchSlot* hb = nullptr;
+        if (Workers* p = peer_.load(std::memory_order_acquire); p != nullptr && n > active())
+            (void) p->post_help(L, &hb);
         int ran = 0;
         for (;;) {
             const int idx = B.next.fetch_add(1, std::memory_order_relaxed);
@@ -366,6 +445,8 @@ private:
         }
         if (ran > 0) B.done.fetch_add(ran, std::memory_order_release);
         while (B.done.load(std::memory_order_acquire) < n) cpu_relax();
+        if (hb != nullptr) close_help(*hb);
+        running_.store(false, std::memory_order_release);
     }
     void work(int id, uint64_t g) {
         worker_slot_[(size_t) id].state.exchange((g << 1) | 1ull, std::memory_order_seq_cst);
@@ -530,6 +611,8 @@ private:
     uint64_t cached_active_epoch_{0};
     Slot slots_[kSlots];
     std::atomic<uint64_t> epoch_{0};
+    std::atomic<Workers*> peer_{nullptr};
+    std::atomic<bool> running_{false};   // a run_seq in progress (lendable()'s hint; post_help's try_lock decides)
     std::vector<std::thread> th_;
 };
 

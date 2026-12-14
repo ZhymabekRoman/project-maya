@@ -47,6 +47,12 @@ if(MAYA_BUILD_TESTS)
                                ${_maya_gpu_include_directories})
     target_link_libraries(glm_tier_engine_test PRIVATE maya_engine)
     add_test(NAME glm_tier_engine_test COMMAND glm_tier_engine_test)
+    # CPU: MAYA_GLM_CPU_LEND's pool lending (glmfast::Workers::set_peer), two pools both ways
+    add_executable(glm_cpu_lend_test tests/glm_dsa/glm_cpu_lend_test.cpp)
+    target_include_directories(glm_cpu_lend_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+                               ${_maya_gpu_include_directories})
+    target_link_libraries(glm_cpu_lend_test PRIVATE maya_engine)
+    add_test(NAME glm_cpu_lend_test COMMAND glm_cpu_lend_test)
   endif()
 
   if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET maya_engine)

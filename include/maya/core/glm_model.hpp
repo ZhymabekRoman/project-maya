@@ -772,6 +772,7 @@ public:
     bool fast_helper_setup(std::string& err);              // MAYA_GLM_EXPERT_HELPER: complementary GPU cache
     bool fast_helper_adapt(std::string& err);              // helper-only, at an idle boundary
     bool fast_helper_check(std::string& err);              // MAYA_GLM_HELPER_CHECK: the helper vs this GPU
+    void cpu_lend_link();                                  // MAYA_GLM_CPU_LEND=1: a split's per-part pools lend idle threads
     void fast_cpu_experts(int il, int ne, const uint8_t* const* blob, const float* w, const float* x, float* out);
     // the same on `pool` with the rows act / hq / ff / dn, or x3 for an EXL3 pack (a verify window's CPU lanes:
     // FastState::win_lane, each with its own rows)

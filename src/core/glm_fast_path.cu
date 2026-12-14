@@ -16,6 +16,7 @@
 // slot while it is overwritten: the device is parked in that layer's wait kernel, the layer's
 // resident experts are excluded, and every other layer's slots are untouched.
 #include "glm_fast_state.hpp"
+#include "glm_slot_ring.hpp"
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "glm_dsa_fast.hpp"   // glm-dsa B2.4
 #include "glm_residual.hpp"   // glm-dsa B2.3
@@ -3330,7 +3331,8 @@ void Glm5Model::lane_experts(glmfast::Workers& pool, uint8_t* act, uint8_t* hq, 
         }
         return;
     }
-    const int threads = pool.active();
+    // (MAYA_GLM_CPU_LEND: plus the idle peer pool's spinning workers, which run() posts this batch to)
+    const int threads = pool.active() + pool.lendable();
     const int T = threads * (kSplit > 0 ? kSplit : std::max(1, std::min(8, 48 / std::max(1, threads))));
     const bool lprof = LaneProf::on();
     std::chrono::steady_clock::time_point lt[6];
@@ -4279,6 +4281,48 @@ static unsigned long long lane_plan(double c_ms, double p_ms, std::string* tab =
 // pool vs one over PCIe - and derives the split: of f RAM-tier experts in a route, the k the host computes so that
 // the slower of the two lanes finishes first (MAYA_GLM_CPU_PLAN=<digits for f = 0..8> overrides).  A CPU slower
 // than the PCIe link at every f leaves the lane off.
+// MAYA_GLM_CPU_LEND=1 (a split whose parts have a pool each, the default on two GPUs): each part's pool lends its idle
+// spinning workers to the next part's pool, the last part's to the first's (glmfast::Workers::set_peer).  A decode runs
+// the parts one after the other, so the part at work had only its own half of the cores (EPYC 7532, two 3090s: 16 of
+// 32 each) while the other half spun; now a part's CPU-lane batch takes the other's idle threads too, and they go back
+// the moment that part posts work of its own.  Off: shared pools (MAYA_GLM_CPU_SHARED=1, 3+ parts), the per-socket or
+// node-split pools (they are concurrent), a drafter's window lanes (they already run on both parts' pools), or pools
+// pinned to different NUMA nodes unless MAYA_GLM_CPU_LEND=2 (the lent threads would read the other node's memory).
+void Glm5Model::cpu_lend_link() {
+    const char* v = getenv("MAYA_GLM_CPU_LEND");
+    const int mode = v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+    if (mode <= 0 || split_next_ == nullptr) return;
+    std::vector<Glm5Model*> ps;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) ps.push_back(m);
+    for (Glm5Model* m : ps) {
+        if (m->fast_ == nullptr || m->fast_->cpu_pool == nullptr || m->dflash_on_) {
+            std::fprintf(stderr, "glm fast: CPU lane lending off (CUDA%d: %s)\n", m->dev_,
+                         m->fast_ == nullptr || m->fast_->cpu_pool == nullptr ? "no CPU lane" : "a drafter's window lanes");
+            return;
+        }
+        for (Glm5Model* o : ps)
+            if (o != m && o->fast_ != nullptr && o->fast_->cpu_pool == m->fast_->cpu_pool) {
+                std::fprintf(stderr, "glm fast: CPU lane lending off (the parts share a pool already)\n");
+                return;
+            }
+        if (mode < 2 && m->fast_->cpu_node >= 0 && m->fast_->cpu_node != ps[0]->fast_->cpu_node) {
+            std::fprintf(stderr, "glm fast: CPU lane lending off (the pools are pinned to different NUMA nodes; "
+                                 "MAYA_GLM_CPU_LEND=2 lends across them)\n");
+            return;
+        }
+    }
+    std::string desc;
+    for (size_t i = 0; i < ps.size(); ++i) {
+        Glm5Model* m = ps[i];
+        Glm5Model* to = ps[(i + 1) % ps.size()];
+        // the lender is m: its workers help `to`'s batches
+        to->fast_->cpu_pool->set_peer(m->fast_->cpu_pool.get());
+        desc += (i ? ", CUDA" : "CUDA") + std::to_string(m->dev_) + " (" +
+                std::to_string(m->fast_->cpu_pool->active()) + ") -> CUDA" + std::to_string(to->dev_);
+    }
+    std::fprintf(stderr, "glm fast: CPU lane lending on: %s (idle workers take the busy part's jobs)\n", desc.c_str());
+}
+
 bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
@@ -10376,9 +10420,6 @@ bool Glm5Model::ckpt_restore(int slot, std::string& err) {
 // per half the KDA snapshot and the DSA runs in that order.
 namespace {
 constexpr uint64_t kSlotMagic = 0x3254534C4159414Dull;   // "MAYALST2" (v2: the ik / ig ring's open pool only)
-constexpr int64_t kSlotChunk = (int64_t) 16 << 20;   // floats: the bounce slot_save / slot_load copy a run through (64 MiB)
-constexpr int kSlotBufs = 4;   // ... as this many buffers, so copies and file I/O overlap
-constexpr int64_t kSlotBufFloats = kSlotChunk / kSlotBufs;   // floats a chunk (16 MiB)
 
 // (start, floats) of each DSA cache run a slot of n positions holds on one half, in file order: in the state arena, or a
 // KV-streamed layer's latents in its host copy (kv_host[il])
@@ -10436,80 +10477,6 @@ float* Glm5Model::slot_bounce() {
     return slot_bounce_;
 }
 
-namespace {
-// The bounce ring of one slot_save / slot_load: buffer b is busy from the copy queued into (or out of) it until the
-// file side is done with it; its event marks the copy's end.  Each copy goes on its half's compute stream (cs), so it
-// follows that half's pending work without a host wait, and the halves' copies run on their GPUs at once.  Pageable
-// (no pinned ring): one buffer, blocking copies.  The destructor waits for whatever is still queued (an error return:
-// the next call reuses these buffers).
-struct SlotRing {
-    float* base = nullptr;
-    int nb = 1;
-    std::vector<float> page;
-    std::vector<cudaEvent_t> ev;
-    int next = 0;
-    double t_wait = 0;   // ms the host waited for copies (what the overlap did not hide)
-    explicit SlotRing(float* pinned) {
-        if (pinned != nullptr) {
-            base = pinned;
-            nb = kSlotBufs;
-        } else {
-            page.resize((size_t) kSlotBufFloats);
-            base = page.data();
-        }
-        ev.assign((size_t) nb, nullptr);
-    }
-    SlotRing(const SlotRing&) = delete;
-    SlotRing& operator=(const SlotRing&) = delete;
-    ~SlotRing() {
-        for (int b = 0; b < nb; ++b) (void) wait(b);
-    }
-    float* buf(int b) const { return base + (size_t) b * (size_t) kSlotBufFloats; }
-    int take() {
-        const int b = next;
-        next = (next + 1) % nb;
-        return b;
-    }
-    bool wait(int b) {   // buffer b's copy is done
-        cudaEvent_t& e = ev[(size_t) b];
-        if (e == nullptr) return true;
-        const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = cudaEventSynchronize(e) == cudaSuccess;
-        cudaEventDestroy(e);
-        e = nullptr;
-        if (!ok) (void) cudaGetLastError();
-        t_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return ok;
-    }
-    bool wait_all() {
-        bool ok = true;
-        for (int b = 0; b < nb; ++b) ok = wait(b) && ok;
-        return ok;
-    }
-    // queue a copy that reads or writes buffer b on st (the current device's); blocking when pageable
-    bool copy(int b, void* dst, const void* src, size_t bytes, cudaStream_t st) {
-        if (page.size() > 0) {
-            if (cudaMemcpy(dst, src, bytes, cudaMemcpyDefault) == cudaSuccess) return true;
-            (void) cudaGetLastError();
-            return false;
-        }
-        cudaEvent_t e = nullptr;
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        // (Default: a streamed layer's latents and a host snapshot are pinned host memory)
-        if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, st) != cudaSuccess || cudaEventRecord(e, st) != cudaSuccess) {
-            (void) cudaGetLastError();
-            (void) cudaStreamSynchronize(st);   // (nothing may still read or write the buffer)
-            cudaEventDestroy(e);
-            return false;
-        }
-        ev[(size_t) b] = e;
-        return true;
-    }
-};
-}  // namespace
 
 uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     std::vector<Glm5Model*> halves;

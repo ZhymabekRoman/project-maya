@@ -1454,6 +1454,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             split_next_.reset();
             return false;
         }
+    cpu_lend_link();   // MAYA_GLM_CPU_LEND=1: the parts' pools lend their idle threads to each other
     cudaSetDevice(dev_);
     std::fprintf(stderr, "glm split: layers %s (one 64 KB host hop per boundary per token)\n", where.c_str());
     return true;
