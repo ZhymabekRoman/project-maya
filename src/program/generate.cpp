@@ -1568,7 +1568,23 @@ static int glm_pack_generate(const Options& o) {
             slot_max = 0;
         }
     }
-    const auto slot_drop = [&](size_t i) {
+    const bool slot_trace = [] { const char* v = std::getenv("MAYA_SLOT_TRACE"); return v && std::atoi(v) != 0; }();
+    const auto slot_drop = [&](size_t i, const char* reason, const std::vector<int32_t>* incoming = nullptr) {
+        if (slot_trace) {
+            const auto& slot = slots[i];
+            const auto& tokens = slot.tokens;
+            const char* match = "unchecked";
+            if (incoming && !abl_req()) {
+                if (tokens.size() >= incoming->size()) match = "too-long";
+                else if (!std::equal(tokens.begin(), tokens.end(), incoming->begin())) match = "token-mismatch";
+                else match = img_hash(tokens.size()) == slot.img ? "eligible" : "image-mismatch";
+            }
+            std::fprintf(stderr,
+                         "glm slot trace: drop reason=%s tokens=%zu bytes=%llu lru_stamp=%llu "
+                         "incoming_tokens=%zu incoming_match=%s\n",
+                         reason, tokens.size(), (unsigned long long) slot.bytes, (unsigned long long) slot.used,
+                         incoming ? incoming->size() : 0, match);
+        }
         if (slots[i].data)                       // a RAM slot: its buffer simply dies
             slots[i].data.reset();
         else {
@@ -1585,8 +1601,7 @@ static int glm_pack_generate(const Options& o) {
         return lru;
     };
     // the conversation in the model (its snapshot, snap_tokens) into a slot
-    const bool slot_trace = [] { const char* v = std::getenv("MAYA_SLOT_TRACE"); return v && std::atoi(v) != 0; }();
-    const auto slot_put = [&](const char* why) {
+    const auto slot_put = [&](const char* why, const std::vector<int32_t>* incoming = nullptr) {
         const auto trace_start = std::chrono::steady_clock::now();
         if (slot_max <= 0 || snap_in_slot || snap_tokens.size() < slot_min) return;
         if (model.ablating()) return;   // (--ablate: a projected conversation is not kept - it is read again)
@@ -1596,8 +1611,9 @@ static int glm_pack_generate(const Options& o) {
             if (!slots[i].anchor && !slots[i].prefix && slots[i].img == snap_img_hash &&
                 slots[i].tokens.size() <= snap_tokens.size() &&
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
-                slot_drop(i);
-        while (!slots.empty() && slots.size() >= (size_t) slot_max) slot_drop(slot_lru(SIZE_MAX));
+                slot_drop(i, "superseded", incoming);
+        while (!slots.empty() && slots.size() >= (size_t) slot_max)
+            slot_drop(slot_lru(SIZE_MAX), "count-cap", incoming);
         const auto trace_save_start = std::chrono::steady_clock::now();
         if (slot_ram) {   // the conversation is parked in a host buffer; nothing touches the disk
             const auto t0 = std::chrono::steady_clock::now();
@@ -1620,7 +1636,7 @@ static int glm_pack_generate(const Options& o) {
             while (slots.size() > 1 && total > slot_cap) {
                 const size_t i = slot_lru(slots.size() - 1);
                 total -= slots[i].bytes;
-                slot_drop(i);
+                slot_drop(i, "byte-cap", incoming);
                 ++evicted;
             }
             char m[288];
@@ -1663,7 +1679,7 @@ static int glm_pack_generate(const Options& o) {
         while (slots.size() > 1 && total > slot_cap) {
             const size_t i = slot_lru(slots.size() - 1);
             total -= slots[i].bytes;
-            slot_drop(i);
+            slot_drop(i, "byte-cap", incoming);
             ++evicted;
         }
         char m[256];
@@ -1690,19 +1706,42 @@ static int glm_pack_generate(const Options& o) {
                 len = t.size();
             }
         }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (slot_trace) {
+            const auto stamp = best == SIZE_MAX ? 0 : slots[best].used;
+            std::fprintf(stderr, "glm slot trace: lookup prompt=%zu slots=%zu matched=%zu lookup=%.3f s lru_stamp=%llu\n",
+                         prompt.size(), slots.size(), len, std::chrono::duration<double>(t0 - trace_find_start).count(),
+                         (unsigned long long) stamp);
+        }
         if (best == SIZE_MAX) {
-            if (slot_trace) std::fprintf(stderr, "glm slot trace: lookup prompt=%zu slots=%zu matched=0 lookup=%.3f s\n", prompt.size(), slots.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - trace_find_start).count());
+            if (slot_trace) {
+                size_t longest_shared = 0, closest_slot = 0, image_mismatches = 0, length_mismatches = 0;
+                for (const auto& slot : slots) {
+                    const auto& tokens = slot.tokens;
+                    const auto mismatch = std::mismatch(tokens.begin(), tokens.end(), prompt.begin(), prompt.end());
+                    const size_t shared = static_cast<size_t>(mismatch.first - tokens.begin());
+                    if (shared > longest_shared) {
+                        longest_shared = shared;
+                        closest_slot = tokens.size();
+                    }
+                    if (shared == prompt.size()) ++length_mismatches;
+                    // With no selected slot, a shorter exact token prefix failed the image hash check.
+                    else if (shared != 0 && shared == tokens.size()) ++image_mismatches;
+                }
+                std::fprintf(stderr,
+                             "glm slot trace: miss prompt=%zu longest_shared_tokens=%zu closest_slot_tokens=%zu "
+                             "same_or_longer_prefix_slots=%zu image_mismatch_slots=%zu\n",
+                             prompt.size(), longest_shared, closest_slot, length_mismatches, image_mismatches);
+            }
             return 0;
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        if (slot_trace) std::fprintf(stderr, "glm slot trace: lookup prompt=%zu slots=%zu matched=%zu lookup=%.3f s\n", prompt.size(), slots.size(), len, std::chrono::duration<double>(t0 - trace_find_start).count());
         std::string e;
         const bool back = slots[best].data
                               ? model.slot_load(*slots[best].data, (int64_t) len, e)
                               : model.slot_load(slots[best].path, (int64_t) len, e);
         if (!back) {
             note("taking a conversation back failed (" + e + ") - trying the next slot or checkpoint");
-            slot_drop(best);
+            slot_drop(best, "restore-failed");
             snap_tokens.clear();
             continue;
         }
@@ -1873,7 +1912,7 @@ static int glm_pack_generate(const Options& o) {
         ckpt_drop_past(0);
         for (size_t i = slots.size(); i-- > 0;) {
             const auto& t = slots[i].tokens;
-            if (t.size() <= prompt.size() && std::equal(t.begin(), t.end(), prompt.begin())) slot_drop(i);
+            if (t.size() <= prompt.size() && std::equal(t.begin(), t.end(), prompt.begin())) slot_drop(i, "non-finite");
         }
         model.reset();
         std::fprintf(stderr, "glm nan guard: %s - this conversation's state is dropped; it is read again from token 0\n",
@@ -1934,7 +1973,7 @@ static int glm_pack_generate(const Options& o) {
         bool from_ckpt = false;
         if (snap_ok && snap_tokens.size() >= ck_len && model.snapshot_restore()) reuse = snap_tokens.size();
         if (reuse == 0 && ck >= 0) {
-            slot_put("");              // the conversation in the model goes on differently past the checkpoint: kept
+            slot_put("", &prompt);     // the conversation in the model goes on differently past the checkpoint: kept
             size_t slot_len = 0;       // a slot that holds more of this prompt is taken instead (below)
             if (slot_max > 0)
                 for (const auto& sl : slots)
@@ -1963,13 +2002,13 @@ static int glm_pack_generate(const Options& o) {
         // (no-op unless MAYA_GLM_PROMPT_CACHE_DIR on a glm-dsa model; the slots are off then)
         if (reuse == 0 && !model.ablating()) maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);
         if (reuse == 0 && slot_max > 0) {
-            slot_put("");              // the conversation in the model, before this prompt overwrites it
+            slot_put("", &prompt);     // the conversation in the model, before this prompt overwrites it
             reuse = slot_take(prompt);
             if (reuse > 0) ckpt_drop_past(0);   // another conversation's state now
         } else if (reuse > 0 && !from_ckpt && slot_max > 0 && !abl_want && getenv("MAYA_GLM_SLOT_ROUNDTRIP") != nullptr) {
             // a test: the restored state goes through a slot file and back - the same tokens must follow
             snap_in_slot = false;
-            slot_put("");
+            slot_put("", &prompt);
             const size_t back = slot_take(prompt);
             if (back != reuse) {
                 std::fprintf(stderr, "glm slots: ROUNDTRIP took back %zu of %zu tokens\n", back, reuse);
@@ -3095,7 +3134,7 @@ static int glm_pack_generate(const Options& o) {
                 for (size_t i = slots.size(); i-- > 0;) {
                     const auto& t = slots[i].tokens;
                     if (t.size() <= gp->prompt.size() && std::equal(t.begin(), t.end(), gp->prompt.begin()))
-                        slot_drop(i);
+                        slot_drop(i, "non-finite");
                 }
             std::printf("ERR %d %s\n", gp->rid, why.c_str());
             ctxs[(size_t) gp->ctx].busy = false;
