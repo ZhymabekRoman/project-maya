@@ -44,11 +44,23 @@ Policies (--policy key:value,key:value; several --policy flags are compared in o
   pick:cnt (the engine: the CPU lane takes the coldest) | pick:recent (the least recently used) | pick:soft
   promote:all  the CPU lane's experts are also copied into free spares ("copies" counts them)
   spares:<n>   spare slots a layer (default 3)        half:<routes>  the count-halving period (default 4096)
+  pin:<x>      MAYA_GLM_PIN_HOT=x: the first residents of the start order never leave (x < 1: a share, else a count)
 """
 import argparse
 import bisect
 import glob
 from collections import defaultdict
+
+
+N_EXPERT = 288   # GLM-5.3-Flash's routed experts a layer (tools/make_profile.py GLM_EXPERT)
+
+
+def pin_hot_count(x, warm, experts):
+    """src/core/glm_memory.hpp's pin_hot_count: the residents MAYA_GLM_PIN_HOT=x pins of `warm` warmed ones."""
+    if not x > 0 or warm <= 0 or warm >= experts:
+        return 0
+    want = int(warm * x) if x < 1 else int(x)
+    return max(0, min(want, warm - max(4, warm // 10)))
 
 
 def load_usage(path):
@@ -109,13 +121,17 @@ def replay(rows, usage, cap, policy, plan, nextn=45, keep=2, p_ms=0.67, c_ms=0.3
     spares_left = {}                 # layer -> spares still free this token
     lastuse, gap, soft, ntouch = {}, {}, {}, {}
     prot = defaultdict(set)
+    pinned = defaultdict(set)        # layer -> experts pinned at the start (pin:<x>)
+    pin_x = float(P.get("pin", 0) or 0)
     for il in {r[0] for r in rows}:
         u = usage.get(il, {})
         top = max(u.values()) if u else 1
         for e, c in u.items():
             cnt[(il, e)] = dcnt[(il, e)] = max(1, 32 * c // top)
-        for e in sorted(u, key=lambda x: -u[x])[:cap - S]:
+        start = sorted(u, key=lambda x: -u[x])[:cap - S]
+        for e in start:
             res[il][e] = 0
+        pinned[il] = set(start[:pin_hot_count(pin_x, len(start), N_EXPERT)])
         spares_left[il] = S
     pos = defaultdict(list)          # (layer, e) -> route indices that use it (hindsight)
     for j, (il_, ids_, _, _n) in enumerate(rows):
@@ -165,10 +181,12 @@ def replay(rows, usage, cap, policy, plan, nextn=45, keep=2, p_ms=0.67, c_ms=0.3
         if prev_il is not None and il <= prev_il:          # a new token: the boundary refills the spares
             for l2, left in spares_left.items():
                 R = res[l2]
+                pin = pinned[l2]
                 for _ in range(S - left):
-                    if not R:
+                    Rv = {e: t for e, t in R.items() if e not in pin} if pin else R
+                    if not Rv:
                         break
-                    del R[victim(l2, R, clock, ridx)]
+                    del R[victim(l2, Rv, clock, ridx)]
                 spares_left[l2] = S
         prev_il = il
         clock += 1

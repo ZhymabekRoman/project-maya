@@ -1888,6 +1888,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             std::fprintf(stderr, "glm fast: CUDA%d the vision encoder borrows the pool's tail (%.2f GB) while it "
                                  "encodes\n", dev_, (double) xtot / 1073741824.0);
         F->cnt.assign((size_t) NL * g.n_expert, 0);
+        F->pinned.assign((size_t) NL * g.n_expert, 0);
         F->usage.assign((size_t) NL * g.n_expert, 0);
         F->pred_of.assign((size_t) NL, std::array<int, 8>{-1, -1, -1, -1, -1, -1, -1, -1});
         const std::string draft_sl = mtp_il_ >= l0_ && mtp_il_ < lt_ && F->L[(size_t) mtp_il_].moe
@@ -5362,13 +5363,27 @@ bool Glm5Model::fast_warm(std::string& err) {
     const size_t N = (size_t) F->n_keys;
     std::vector<unsigned long long> th(2 * N + (size_t) NL * gf::kSpares, 0ull);
     std::vector<int> next((size_t) NL, 0);
+    // MAYA_GLM_PIN_HOT (opt-in): the first of each layer's warmed residents - the start order's hottest: a usage file's,
+    // the expert profile's (--expert-profile, e.g. one made from this machine's own --dump-routing trace) - stay in
+    // VRAM for the whole run; the rest of the pool follows the routes as before
+    static const double pin_hot = [] {
+        const char* v = getenv("MAYA_GLM_PIN_HOT");
+        return v != nullptr ? std::atof(v) : 0.0;
+    }();
+    size_t n_pinned = 0, n_pin_layers = 0;
+    if (F->pinned.size() != F->cnt.size()) F->pinned.assign(F->cnt.size(), 0);
     for (int il = l0_; il < lt_; ++il) {
         if (!F->L[(size_t) il].moe) continue;
         auto& P = F->lp[(size_t) il];
         const int nv = glmfast::warm_pool_slots(F->unified_memory, P.n, g.n_expert, gf::kSpares);
+        const int npin = glmfast::pin_hot_count(pin_hot, std::min(nv, P.n_main), g.n_expert);
+        n_pinned += (size_t) npin;
+        n_pin_layers += npin > 0;
+        std::fill(F->pinned.begin() + (size_t) il * g.n_expert, F->pinned.begin() + (size_t) (il + 1) * g.n_expert, 0);
         for (int j = 0; j < nv; ++j) {
             const int e = order[(size_t) il][(size_t) j];
             const int key = il * g.n_expert + e;
+            if (j < npin) F->pinned[(size_t) key] = 1;   // (slot j < n_main: a main slot, never lent)
             P.key[(size_t) j] = e;
             P.st[(size_t) j] = FastState::kResident;
             F->slot_of[(size_t) key] = j;
@@ -5516,6 +5531,9 @@ bool Glm5Model::fast_warm(std::string& err) {
     std::fprintf(stderr, "glm fast: CUDA%d tiers warm: %zu experts (%.1f GB) in %.0f s (%.1f MB/s; %s)\n", dev_,
                  jobs.size(), (double) total_bytes / 1e9, s, (double) total_bytes / 1e6 / std::max(1e-9, s),
                  how.c_str());
+    if (n_pinned > 0)
+        std::fprintf(stderr, "glm fast: CUDA%d pinned %zu hot experts in VRAM over %zu layers (MAYA_GLM_PIN_HOT=%g)\n",
+                     dev_, n_pinned, n_pin_layers, pin_hot);
     if (glmwarm::sum_on()) glmwarm::print_digest(*this);   // glm-dsa B8.1: MAYA_GLM_WARM_SUM
     return true;
 }
@@ -7163,6 +7181,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
             uint64_t bt = UINT64_MAX;
             for (int s2 = 0; s2 < P.n; ++s2) {
                 if (P.st[(size_t) s2] != FastState::kResident) continue;
+                if (F->is_pinned((size_t) il * g.n_expert + P.key[(size_t) s2])) continue;   // MAYA_GLM_PIN_HOT
                 const uint32_t c = vram_lru ? 0u : F->cnt[(size_t) il * g.n_expert + P.key[(size_t) s2]];
                 if (c < bc || (c == bc && P.tick[(size_t) s2] < bt)) {
                     bc = c;
@@ -7386,7 +7405,8 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 for (int s2 = 0; s2 < P.n; ++s2) {
                     if (P.st[(size_t) s2] == FastState::kFree) {
                         if (nfree < (bg_fill > 0 ? 8 : 1)) frees[nfree++] = s2;
-                    } else if (P.st[(size_t) s2] == FastState::kResident && P.key[(size_t) s2] >= 0) {
+                    } else if (P.st[(size_t) s2] == FastState::kResident && P.key[(size_t) s2] >= 0 &&
+                               !F->is_pinned((size_t) il * NE + P.key[(size_t) s2])) {   // (MAYA_GLM_PIN_HOT)
                         const uint32_t c = F->cnt[(size_t) il * NE + P.key[(size_t) s2]];
                         if (c < cold) {
                             cold = c;
@@ -7394,8 +7414,13 @@ bool Glm5Model::fast_boundary(std::string& err) {
                         }
                     }
                 }
-                glmheat::window_victim(heat, P.n, P.st.data(), FastState::kResident, P.key.data(), P.tick.data(),
-                                       (size_t) il * NE, cs, cold);   // glm-dsa B15.8: the LRU window's coldest
+                {
+                    const int cs0 = cs;
+                    const uint32_t cold0 = cold;
+                    glmheat::window_victim(heat, P.n, P.st.data(), FastState::kResident, P.key.data(), P.tick.data(),
+                                           (size_t) il * NE, cs, cold);   // glm-dsa B15.8: the LRU window's coldest
+                    if (cs >= 0 && F->is_pinned((size_t) il * NE + P.key[(size_t) cs])) cs = cs0, cold = cold0;   // (PIN_HOT)
+                }
                 // the layer's hottest RAM-only experts: one for each free slot (at least one: the demotion's candidate)
                 const int want = std::max(1, nfree);
                 std::array<Cand, 8> top{};

@@ -339,5 +339,17 @@ int main() {
             if (left0 == 29 * GB + 768 * M) assert(pinned > left0 - keep - 3 * 9 * M);   // (no more than a slot a class lost)
         }
     }
+    {   using maya::core::glmfast::pin_hot_count;   // MAYA_GLM_PIN_HOT: a share or a count of a layer's warmed residents, leaving max(4, warm / 10) unpinned
+        assert(pin_hot_count(0.0, 100, 288) == 0);
+        assert(pin_hot_count(-1.0, 100, 288) == 0);
+        assert(pin_hot_count(0.5, 100, 288) == 50);
+        assert(pin_hot_count(0.99, 100, 288) == 90);
+        assert(pin_hot_count(12.0, 100, 288) == 12);
+        assert(pin_hot_count(1e12, 100, 288) == 90);
+        assert(pin_hot_count(12.0, 10, 288) == 6);
+        assert(pin_hot_count(0.5, 4, 288) == 0);
+        assert(pin_hot_count(0.5, 288, 288) == 0);   // every expert in VRAM: no eviction to guard against
+        assert(pin_hot_count(0.5, 0, 288) == 0);
+    }
     std::puts("GLM memory policy checks passed (CPU only)");
 }
