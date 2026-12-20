@@ -4702,6 +4702,10 @@ class Service:
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
+            messages, scrubbed = loop_guard.scrub_calls(messages)
+            if scrubbed:
+                print(f"[maya] loop guard: {scrubbed} earlier tool calls carry a word loop - cut to its first copy in "
+                      f"the prompt", flush=True)
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:

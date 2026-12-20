@@ -349,31 +349,30 @@ class ToolCalls(unittest.TestCase):
     BASH_END = "\necho qc</arg_value></tool_call>"
 
     def test_a_word_loop_inside_a_call_is_cut_and_the_call_stays_whole(self):
-        # GLM-5.3-Flash in Claude Code: `# intent: the = the = ...` 47 times at the head of every Bash command (here a
-        # loop the cut ends: 20 copies, the first 16 of them make it one)
+        # GLM-5.3-Flash in Claude Code: `# intent: the = the = ...` 47 times at the head of every Bash command (here
+        # 20: a model the cuts do not move, cut every WORD_REPS copies)
         text = self.BASH + " the =" * 20 + self.BASH_END
         g = self.guard()
         acts, kept = self.feed(g, text)
-        self.assertEqual([(a.kind, a.where) for a in acts], [(LG.PENALTY, "tool call")])
-        self.assertGreater(acts[0].drop, 0)
+        self.assertTrue(acts and all((a.kind, a.where) == (LG.PENALTY, "tool call") and a.drop > 0 for a in acts))
+        self.assertLessEqual(len(acts), LG.TOOL_CUTS)
         self.assertEqual(g.hits, {"thinking": 0, "answer": 0})   # (not counted against the answer: no stop)
         m = re.fullmatch(r"<tool_call>Bash<arg_key>command</arg_key><arg_value># intent:((?: the =)+)(.*)"
                          r"</arg_value></tool_call>", kept, re.S)
         self.assertIsNotNone(m, kept)
-        self.assertLessEqual(m.group(1).count("the"), 2 + 4)   # (the detector's block, and what came after the cut)
+        self.assertLess(kept.count("the"), LG.WORD_REPS)    # (never 8 copies in a row: cut to the first each time)
 
-    def test_a_word_loop_is_held_back_inside_a_call(self):
-        # the repeats are cut before any of them streams: the client (and the next request's history) never has them
+    def test_a_word_loop_is_seen_at_word_reps_copies(self):
+        # a model copying a 47-copy loop from its history writes 94 tokens: under the token detector's 96
         g = self.guard()
         for t in chars(self.BASH):
             g.push(t)
-        held = []
+        n = 0
         for t in chars(" the =" * 40):
+            n += 1
             if g.push(t) is not None:
                 break
-            held.append(g.hold)
-        self.assertGreater(max(held), LG.HOLD_MAX)          # (prose would have let all but 64 of them out)
-        self.assertLessEqual(max(held), LG.HOLD_MAX_TOOL)
+        self.assertEqual(n, LG.WORD_REPS * len(" the ="))
 
     def test_word_loops_in_a_call_are_cut_a_few_times_then_only_penalised(self):
         g = self.guard()
@@ -421,6 +420,26 @@ class ToolCalls(unittest.TestCase):
             smp, n = g.sampling({"temperature": 1.0}, len(kept) + 1, 499)
             self.assertNotIn("logit_bias", smp)             # (one step only; the penalty goes on)
             self.assertEqual(smp["repetition_penalty"], LG.LOOP_PENALTY)
+
+    def test_the_history_s_word_loops_are_cut_in_the_prompt(self):
+        loop = "# intent:" + " the =" * 47 + " the\necho qk"
+        msgs = [{"role": "user", "content": "go"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "Bash", "arguments": {"command": loop}}}]},
+                {"role": "tool", "content": "qk"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "Bash",
+                                                                   "arguments": json.dumps({"command": loop})}}]},
+                {"role": "tool", "content": "qk"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "Write", "arguments": {
+                    "content": "board = [" + "0, " * 80 + "]\n" + "foo bar baz qux " * 3}}}]}]
+        out, n = LG.scrub_calls(msgs)
+        self.assertEqual(n, 2)
+        self.assertEqual(out[1]["tool_calls"][0]["function"]["arguments"], {"command": "# intent: the = the\necho qk"})
+        self.assertEqual(json.loads(out[3]["tool_calls"][0]["function"]["arguments"]),
+                         {"command": "# intent: the = the\necho qk"})
+        self.assertIs(out[5], msgs[5])                       # (numbers and a short repeat stay as written)
+        self.assertIs(out[0], msgs[0])
+        self.assertEqual(LG.scrub_calls(out), (out, 0))     # (cut once: the next request's prompt starts the same)
+        self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"]["command"], loop)   # (the request's own)
 
     def test_without_a_piece_it_is_the_plain_guard(self):
         acts, _ = self.feed(LG.ToolSafeGuard(), "x" + self.CALL * 3)

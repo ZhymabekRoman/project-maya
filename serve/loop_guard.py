@@ -358,6 +358,10 @@ HOLD_MAX_TOOL = 256     # the repeating tail held back inside a tool call (a cli
 WORD_UNIT_MAX = 32      # a word loop's unit: at most this many characters ...
 _WORD = re.compile(r"[A-Za-z]{2,}")     # ... with a word in it and something besides letters ("the = ", "ok. ")
 TOOL_CUTS = 3           # word loops cut in one call; after these the call's loops only get the penalty, as others
+WORD_REPS = 8           # a word loop in a call is seen at this many copies of its unit back to back ...
+WORD_SPAN = 32          # ... covering this many characters at least (the token detector needs ~96 tokens: a model
+                        # that copies a 47-copy loop from its history writes 94 and stops just short of it)
+_CALL_KEEP = 2 * WORD_UNIT_MAX * WORD_REPS   # the call's text kept for that check
 BAN = -100.0            # the logit bias of the token that would start the next copy (-100 bans it), for one step
 
 
@@ -392,6 +396,8 @@ class ToolSafeGuard(LoopGuard):
         self.texts: deque[str] = deque(maxlen=P_MAX + 1)   # the last tokens' text (a word loop's unit is read in it)
         self.cuts = 0                           # word loops cut in this call
         self.ban: tuple[int, int] | None = None   # (the token, at the tokens written) banned for the next step
+        self.call_text = ""                     # the tail of the call's text now (the word-loop check reads it)
+        self.n = 0                              # the tokens pushed (what a resume keeps of them is told by `kept`)
 
     @property
     def hold(self) -> int:
@@ -408,7 +414,7 @@ class ToolSafeGuard(LoopGuard):
                 break
             self.in_tool = not self.in_tool
             if self.in_tool:
-                self.tool_penalised, self.call_n, self.cuts = False, 0, 0
+                self.tool_penalised, self.call_n, self.cuts, self.call_text = False, 0, 0, ""
             buf = buf[m.end():]
         self.tail = buf[-_TAIL:]
         return was or self.in_tool
@@ -418,11 +424,20 @@ class ToolSafeGuard(LoopGuard):
             return super().push(t, written)
         text = self.piece(t) or ""
         self.texts.append(text)
+        self.n += 1
         inside = self._follow(text)
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
+        if self.in_tool:
+            self.call_text = (self.call_text + text)[-_CALL_KEEP:]
         thinking = self.in_think                 # (before push: its think_end token ends it first)
         act = super().push(t, written)
+        if act is None and self.in_tool and self.cuts < TOOL_CUTS:
+            act = self._word_loop(written)       # (a word loop the token detector would see only much later)
+            if act is not None:
+                self.cuts += 1
+                self.events.append(act)
+                return act
         if act is None and self.storm is not None and thinking and not inside:
             # (the thinking's words, for a fragment storm: the token's pieces, and at its end the word it ends in)
             hit = self.storm.flush() if t == self.think_end else self.storm.feed(text)
@@ -449,13 +464,51 @@ class ToolSafeGuard(LoopGuard):
         self.events.append(act)
         return act
 
+    def _word_loop(self, written: int | None) -> Action | None:
+        """The call's text ends in one word loop's unit (word_unit) WORD_REPS times or more, WORD_SPAN characters at
+        least: the Action that cuts it to its first copy (drop: the whole tokens after it; period: the unit's length
+        in tokens when the tokens repeat with it, else 0 - then nothing is banned).  None otherwise."""
+        tail = self.call_text
+        for u in range(2, WORD_UNIT_MAX + 1):
+            span = max(u * WORD_REPS, WORD_SPAN)
+            if len(tail) < span:
+                break
+            s = tail[-span:]
+            if s[u:] != s[:-u]:
+                continue
+            if word_unit(s) is None:
+                return None
+            j = len(tail) - span                # (how far back the run goes)
+            while j > 0 and tail[j - 1] == tail[j - 1 + u]:
+                j -= 1
+            extra = len(tail) - j - u           # the characters after the first copy
+            texts = list(self.texts)
+            drop, chars, period = 0, 0, 0
+            for k in range(1, min(len(texts), self.call_n) + 1):
+                chars += len(texts[-k])
+                if not period and chars % u == 0 and chars > 0:
+                    period = k
+                if chars > extra:
+                    break
+                drop = k
+            if drop == 0:
+                return None
+            return Action(PENALTY, period, (len(tail) - j) / u, drop, "tool call",
+                          written if written is not None else 0)
+        return None
+
     def resume(self, kept: list[int], act: Action) -> None:
+        gone = max(0, self.n - len(kept))       # (what was dropped: the server keeps what was sent already)
+        for _ in range(min(gone, len(self.texts))):
+            self.call_text = self.call_text[:len(self.call_text) - len(self.texts.pop())]
+        self.call_n = max(0, self.call_n - gone)
+        self.n = len(kept)
         self.since_tool = max(0, self.since_tool - act.drop)
         if self.storm is not None:
             self.storm.clear()                  # (the same word again counts from here; its storm count stays)
         super().resume(kept, act)
         self.ban = None
-        if self.bias and act.where == "tool call" and act.drop > 0 and len(kept) >= act.period:
+        if self.bias and act.where == "tool call" and act.drop > 0 and 0 < act.period <= len(kept):
             # kept still ends in a whole copy (what was sent may hold more of them): the loop's next token is the one
             # a period back
             self.ban = (kept[-act.period], len(kept))
@@ -474,6 +527,66 @@ class ToolSafeGuard(LoopGuard):
         bias = smp.get("logit_bias")
         smp["logit_bias"] = {**(bias if isinstance(bias, dict) else {}), tok: BAN}
         return smp, 1
+
+
+# ------------------------------------------------------------------------------------------- loops in the history
+# A conversation whose earlier tool calls hold a word loop (`# intent: the = the = ...` 47 times, call after call)
+# teaches the model to write it again: each new call copies the ones before it, at their length - just under what the
+# detector above needs.  So in the prompt (only there: the client's own history is not touched) a word loop in a
+# call's arguments - one unit (word_unit) WORD_REPS times or more back to back - is cut to its first copy.  Each
+# call's text is cut by itself alone, so the next request's prompt starts the same and the cache holds after the first.
+SCRUB = os.environ.get("MAYA_LOOP_GUARD_SCRUB", "1") not in ("0", "off", "false", "no")   # (read once)
+_LOOP_RUN = re.compile(r'([^"\\]{2,%d}?)\1{%d,}' % (WORD_UNIT_MAX, WORD_REPS - 1), re.S)
+
+
+@functools.lru_cache(maxsize=8192)
+def scrub_text(text: str) -> str:
+    """`text` with each word loop in it cut to its first copy (the same text when it holds none)."""
+    if len(text) < WORD_SPAN:
+        return text
+
+    def one(m: re.Match) -> str:
+        whole = m.group(0)
+        return m.group(1) if len(whole) >= WORD_SPAN and word_unit(whole) is not None else whole
+    return _LOOP_RUN.sub(one, text)
+
+
+def _scrub_value(v):
+    if isinstance(v, str):
+        return scrub_text(v)
+    if isinstance(v, dict):
+        out = {k: _scrub_value(x) for k, x in v.items()}
+        return v if all(out[k] is v[k] for k in v) else out
+    if isinstance(v, list):
+        out = [_scrub_value(x) for x in v]
+        return v if all(a is b for a, b in zip(out, v)) else out
+    return v
+
+
+def scrub_calls(messages: list[dict]) -> tuple[list[dict], int]:
+    """The conversation with the word loops in its tool calls' arguments cut (scrub_text), and how many calls
+    changed.  A JSON string of arguments is cut as text: a unit never holds a quote or a backslash, so it stays
+    JSON."""
+    if not SCRUB:
+        return messages, 0
+    out, n = [], 0
+    for m in messages:
+        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if not calls:
+            out.append(m)
+            continue
+        new_calls = []
+        for c in calls:
+            fn = c.get("function") if isinstance(c.get("function"), dict) else None
+            args = (fn or c).get("arguments")
+            new = _scrub_value(args)
+            if new is args or new == args:
+                new_calls.append(c)
+                continue
+            n += 1
+            new_calls.append({**c, "function": {**fn, "arguments": new}} if fn is not None else {**c, "arguments": new})
+        out.append({**m, "tool_calls": new_calls} if any(a is not b for a, b in zip(new_calls, calls)) else m)
+    return out, n
 
 
 # ------------------------------------------------------------------------------------------------ across turns

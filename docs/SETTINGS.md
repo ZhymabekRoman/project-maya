@@ -617,11 +617,16 @@ model (GLM, DeepSeek, MiniMax) - beside the GLM engine's own check for short pat
   again) only gets the short penalty, once a call, with every token kept. A **word loop** is the exception: one
   short unit with a word in it (up to 32 characters, such as `the = the = the = ...` at the head of a Bash command,
   which GLM-5.3-Flash Maya-M wrote 47 times into every call of a Claude Code session, each call copying the ones
-  before it). Its repeats are dropped as in prose (the first copy stays, so the call still parses), the short
-  penalty follows, and on engines that apply `logit_bias` the token that would start the next copy is banned for
-  one step. Inside a call the stream holds back up to 256 tokens of a repeating tail, so the repeats are cut before
-  the client (or the next request's history) gets them. At most 3 cuts a call; units of digits and punctuation
-  (`0, 0, 0`) and longer ones keep every token as before.
+  before it). It is seen at 8 copies back to back (32 characters at least), its repeats are dropped (the first copy
+  stays, so the call still parses), the short penalty follows, and on engines that apply `logit_bias` the token that
+  would start the next copy is banned for one step. Inside a call the stream holds back up to 256 tokens of a
+  repeating tail. At most 3 cuts a call; units of digits and punctuation (`0, 0, 0`) and longer ones keep every
+  token as before.
+- **Word loops already in the history:** a conversation whose earlier tool calls hold such a loop teaches the model
+  to write it again at the same length. In the prompt (the client's history is not touched) each earlier call's
+  word loops are cut to their first copy; each call is cut by itself alone, so after the first request the prompt
+  starts the same and the cache holds (that first request reads the conversation again from the first call it
+  cut). `MAYA_LOOP_GUARD_SCRUB=0` leaves the history as it is.
 - **Streaming:** the stream is at most 64 tokens behind the model. Tokens that repeat what came before them are held
   back only for that short tail; a block the model copies from earlier in its output (a draft written again, a
   restated plan) streams on as it is written. What was sent stays; a loop's repeats past the tail are cut from what
