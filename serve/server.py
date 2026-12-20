@@ -4702,6 +4702,10 @@ class Service:
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
+            messages, scrubbed = loop_guard.scrub_calls(messages)
+            if scrubbed:
+                print(f"[maya] loop guard: {scrubbed} earlier tool calls carry a word loop - cut to its first copy in "
+                      f"the prompt", flush=True)
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
@@ -5844,7 +5848,9 @@ class Service:
                     for again in (False, True):
                         guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
                                                          piece=self._guard_piece(),
-                                                         storms=self._qwen4moe_guard()) \
+                                                         storms=self._qwen4moe_guard(),
+                                                         bias=(getattr(self.engine, "info", None) or {})
+                                                         .get("logit_bias") == 1) \
                             if guard_on else None       # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone)
                         guards[:] = [guard] if guard is not None else []
                         sliced, got = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard), 0

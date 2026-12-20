@@ -345,6 +345,102 @@ class ToolCalls(unittest.TestCase):
         smp, _ = g.sampling({"temperature": 0}, acts[0].at, 100)
         self.assertEqual(smp["repetition_penalty"], LG.LOOP_PENALTY)
 
+    BASH = "<tool_call>Bash<arg_key>command</arg_key><arg_value># intent:"
+    BASH_END = "\necho qc</arg_value></tool_call>"
+
+    def test_a_word_loop_inside_a_call_is_cut_and_the_call_stays_whole(self):
+        # GLM-5.3-Flash in Claude Code: `# intent: the = the = ...` 47 times at the head of every Bash command (here
+        # 20: a model the cuts do not move, cut every WORD_REPS copies)
+        text = self.BASH + " the =" * 20 + self.BASH_END
+        g = self.guard()
+        acts, kept = self.feed(g, text)
+        self.assertTrue(acts and all((a.kind, a.where) == (LG.PENALTY, "tool call") and a.drop > 0 for a in acts))
+        self.assertLessEqual(len(acts), LG.TOOL_CUTS)
+        self.assertEqual(g.hits, {"thinking": 0, "answer": 0})   # (not counted against the answer: no stop)
+        m = re.fullmatch(r"<tool_call>Bash<arg_key>command</arg_key><arg_value># intent:((?: the =)+)(.*)"
+                         r"</arg_value></tool_call>", kept, re.S)
+        self.assertIsNotNone(m, kept)
+        self.assertLess(kept.count("the"), LG.WORD_REPS)    # (never 8 copies in a row: cut to the first each time)
+
+    def test_a_word_loop_is_seen_at_word_reps_copies(self):
+        # a model copying a 47-copy loop from its history writes 94 tokens: under the token detector's 96
+        g = self.guard()
+        for t in chars(self.BASH):
+            g.push(t)
+        n = 0
+        for t in chars(" the =" * 40):
+            n += 1
+            if g.push(t) is not None:
+                break
+        self.assertEqual(n, LG.WORD_REPS * len(" the ="))
+
+    def test_word_loops_in_a_call_are_cut_a_few_times_then_only_penalised(self):
+        g = self.guard()
+        acts, _ = self.feed(g, self.BASH)
+        for _ in range(LG.TOOL_CUTS + 2):
+            acts += self.feed(g, " the =" * 30 + " x" * 5)[0]
+        self.assertEqual([a.drop > 0 for a in acts], [True] * LG.TOOL_CUTS + [False])
+        acts, _ = self.feed(g, "</arg_value></tool_call>\n" + self.BASH + " the =" * 30)
+        self.assertTrue(acts and acts[0].drop > 0)          # (a new call: cut again)
+
+    def test_a_number_loop_or_a_long_one_in_a_call_keeps_every_token(self):
+        for body in ("0, " * 80, "".join(f"line {i % 3}: alpha beta gamma delta\n" for i in range(40))):
+            text = "<tool_call>write_file<arg_key>content</arg_key><arg_value>" + body + "</arg_value></tool_call>"
+            acts, kept = self.feed(self.guard(), text)
+            self.assertEqual(kept, text)
+            self.assertEqual([a.drop for a in acts], [0])
+
+    def test_word_unit(self):
+        self.assertEqual(LG.word_unit(" the = the = the = the ="), " the =")
+        self.assertEqual(LG.word_unit("ok. ok. ok. ok. "), "ok. ")
+        for text in ("0, 0, 0, 0, ", "aaaaaaaa", "abababab", "-=-=-=-=", " x = x = x = x =",
+                     "the quick brown fox jumps over the lazy dog. " * 2):
+            self.assertIsNone(LG.word_unit(text), text)
+
+    def test_the_next_copy_is_banned_for_one_step_where_the_engine_can(self):
+        text = self.BASH + " the =" * 47
+        for bias in (False, True):
+            g = self.guard(bias=bias)
+            kept, act = [], None
+            for t in chars(text):
+                kept.append(t)
+                act = g.push(t, len(kept))
+                if act is not None:
+                    break
+            del kept[len(kept) - act.drop:]
+            g.resume(kept, act)
+            smp, n = g.sampling({"temperature": 1.0, "logit_bias": {7: 2.0}}, len(kept), 500)
+            self.assertEqual(smp["repetition_penalty"], LG.LOOP_PENALTY)
+            if not bias:
+                self.assertNotIn(kept[-act.period], smp["logit_bias"])
+                continue
+            nxt = kept[-act.period]
+            self.assertEqual(chr(nxt), text[len(kept)])     # (the token the loop would write next)
+            self.assertEqual((smp["logit_bias"], n), ({7: 2.0, nxt: LG.BAN}, 1))
+            smp, n = g.sampling({"temperature": 1.0}, len(kept) + 1, 499)
+            self.assertNotIn("logit_bias", smp)             # (one step only; the penalty goes on)
+            self.assertEqual(smp["repetition_penalty"], LG.LOOP_PENALTY)
+
+    def test_the_history_s_word_loops_are_cut_in_the_prompt(self):
+        loop = "# intent:" + " the =" * 47 + " the\necho qk"
+        msgs = [{"role": "user", "content": "go"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "Bash", "arguments": {"command": loop}}}]},
+                {"role": "tool", "content": "qk"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "Bash",
+                                                                   "arguments": json.dumps({"command": loop})}}]},
+                {"role": "tool", "content": "qk"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "Write", "arguments": {
+                    "content": "board = [" + "0, " * 80 + "]\n" + "foo bar baz qux " * 3}}}]}]
+        out, n = LG.scrub_calls(msgs)
+        self.assertEqual(n, 2)
+        self.assertEqual(out[1]["tool_calls"][0]["function"]["arguments"], {"command": "# intent: the = the\necho qk"})
+        self.assertEqual(json.loads(out[3]["tool_calls"][0]["function"]["arguments"]),
+                         {"command": "# intent: the = the\necho qk"})
+        self.assertIs(out[5], msgs[5])                       # (numbers and a short repeat stay as written)
+        self.assertIs(out[0], msgs[0])
+        self.assertEqual(LG.scrub_calls(out), (out, 0))     # (cut once: the next request's prompt starts the same)
+        self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"]["command"], loop)   # (the request's own)
+
     def test_without_a_piece_it_is_the_plain_guard(self):
         acts, _ = self.feed(LG.ToolSafeGuard(), "x" + self.CALL * 3)
         self.assertTrue(acts and acts[0].drop > 0)
@@ -505,6 +601,24 @@ class Server(unittest.TestCase):
         m = svc.metrics()
         self.assertEqual({k: m["loop_guard"][k] for k in ("detected", "penalised", "thinking_closed", "stopped")},
                          dict.fromkeys(("detected", "penalised", "thinking_closed", "stopped"), 0))
+
+    def test_a_word_loop_in_a_tool_call_never_reaches_the_client(self):
+        head = "<tool_call>Bash<arg_key>command</arg_key><arg_value># intent:"
+        eng = LoopingEngine(Tok(), head, " the =", escape="\necho qc</arg_value></tool_call>")
+        svc = self.service(eng)
+        tools = [{"name": "Bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+        calls, streamed = [], ""
+        for kind, val in svc.run(svc.tok.encode("go"), False, tools, 3000, {}, threading.Event()):
+            if kind == "event" and val.kind == "tool_args":
+                streamed += val.text
+            elif kind == "event" and val.kind == "tool_call" and val.complete:
+                calls.append(val.call.arguments)
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]["command"]
+        self.assertTrue(cmd.startswith("# intent: the =") and cmd.endswith("\necho qc"), cmd)
+        self.assertLessEqual(cmd.count("the"), 4, cmd)      # (47 before: every one sent and kept in the history)
+        self.assertLessEqual(streamed.count("the"), 4, streamed)
+        self.assertEqual(len(eng.calls), 2)                 # (the cut, then on with the penalty)
 
     def test_the_request_sampling_comes_back_after_the_window(self):
         long_escape = " ".join(f"Step {i}: the term at {i} is {i * i % 97}." for i in range(30))
